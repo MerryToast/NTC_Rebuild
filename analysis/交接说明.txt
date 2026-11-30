@@ -1,0 +1,112 @@
+NTC 四通道 Qt 上位机任务交接
+
+当前状态
+目前已完成原程序静态分析、需求确认、Qt 环境验证、QCustomPlot 查找与本地集成验证。
+完整的四通道上位机尚未实现，真实模块尚未联机测试。
+用户本轮要求总结进度，便于交给其他模型继续操作；未要求自动启动其他模型或代理。
+
+工作目录
+E:\QT_learn\NTC_Rebuild
+Windows，PowerShell。初始目录为空，目前不是 Git 仓库。
+此前检查的目录中未发现适用的 AGENTS.md；接手时仍应遵循届时可见的项目说明。
+
+用户明确需求
+1. 用 Qt 重写原 NTC 上位机，实际设备是 4 路模块。
+2. 读取监测第 1–4 路温度。
+3. 四路温度各用一张独立波形图显示。
+4. 用户明确不使用原生 QChart，要求复用其他 Qt 工程中的 QCustomPlot。
+5. 采集过程中，以及停止采集后，均能将四路温度连同时间戳导出 CSV。
+6. 设置一个温度阈值，四路最大温度严格超过阈值时弹出警告框。
+
+建议默认方案（属于实现建议，并非用户逐项确认）
+四张图按 2×2 排列、横轴时间同步；CSV 合并为一个文件，列为 timestamp,ch1_c,ch2_c,ch3_c,ch4_c。
+默认采集周期 1000 ms，可配置。四路共用同一次完整响应的接收时间戳，包含日期和毫秒，建议明确时区。
+采集中导出当前历史快照，采集继续；停止采集保留历史。
+持续超温期间只弹一次，恢复至阈值及以下后允许再次触发；警告框采用非阻塞显示。
+故障和无效数据不参与最大值判断；曲线显示点数与完整导出历史分开管理。
+当前需求是界面告警，没有设备停机/射频断开等硬件联锁要求。
+
+原程序位置与分析结果
+E:\张寅楠\01.实验室项目\21.华为射频发热\03.测试平台\上位机\NTC上位机软件-V1.7
+目录是发布包，包含 NTC变送器调试软件.exe、DLL、PDB，没有找到原始源码工程。
+程序为 C# Windows Forms / .NET Framework 4.8，旧 Excel 功能使用 EPPlus/NPOI。
+使用 ILSpyCmd 9.1.0.7988 反编译到 analysis/legacy_v1_7。
+主要参考代码：analysis/legacy_v1_7/usart/Form1.cs。
+其中 .csproj 是反编译生成的参考工程，不是原始源码工程，也没有验证它能重新编译。
+没有运行旧 EXE、打开串口、发送设备命令或修改原项目。
+
+四路协议基线（来自旧程序，最终需模块联调确认）
+- 串口：界面默认 9600、8N1，站号 1；实际参数需按设备设置。
+- 功能码 0x03，从寄存器地址 0x0000 连续读 4 个寄存器。
+- 站号 1 请求前六字节：01 03 00 00 00 04，后接 CRC16 低字节、高字节。
+- 正常响应 13 字节：站号、03、08、8 字节温度数据、2 字节 CRC。
+- 每路温度为大端有符号 int16，除以 10 得摄氏度。
+- 原始值 60536 / 0xEC78 是故障码，须先识别故障再解码数值。
+- CRC 初值 0xFFFF，多项式 0xA001，低字节先传。
+- 串口接收需缓存，处理分段及多帧连续到达；校验地址、功能码、字节数、帧长、CRC。
+- 四路数据可在一次请求中取得，无需为四张图分别请求。
+- 原程序 24 路从 0x0040 读；用户已明确是 4 路模块，本次按 0x0000。
+
+旧代码定位
+Form1.cs:752，SpCom_DataReceived：接收、CRC 和温度解码。
+Form1.cs:1226，InitPort：串口配置。
+Form1.cs:1238，CRC16LH：CRC 算法。
+Form1.cs:1303，timer1_Tick：按路数构造轮询请求。
+Form1.cs:3554，AsyncMethod：旧 Excel 保存逻辑。
+
+重写时需要规避的旧实现问题
+轮询固定额外等待 500 ms，设置 1000 ms 并不等于精确 1 Hz。
+接收依赖固定 sleep 和针对 32 字节的特殊拼接。
+保存线程直接读取界面文本，反复打开和重写 Excel 工作簿。
+多处 Application.DoEvents() 忙等，以及全局标志区分响应。
+第 17 路偏移量设置写入固定值，但与本次四路只读方案无关。
+
+QCustomPlot 已找到并集成
+原始文件：
+E:\QT_learn\01HUAWEI_Qt_verision\HUAWEI_Multiphysics_Qtver1d92\qcustomplot.h
+E:\QT_learn\01HUAWEI_Qt_verision\HUAWEI_Multiphysics_Qtver1d92\qcustomplot.cpp
+版本 2.1.0。其他项目如 E:\QT_learn\03PRT4000 和 UpperSun 中也有同版本源码。
+现有华为项目 mainwindow.cpp:489 的 configureGraph 展示了拖动、缩放、坐标轴及曲线配置；多处使用 rpQueuedReplot。
+
+当前已复制到：third_party/qcustomplot/qcustomplot.h 和 qcustomplot.cpp。
+原华为项目的 cpp 额外引入了 GL/freeglut.h，初次编译因此失败。
+已在当前目录副本中移除未使用的 GLUT_DISABLE_ATEXIT_HACK 和 GL/freeglut.h 引用，保留其余实现和版权头；原工程未改。
+当前采用普通 QWidget 绘制，不启用 QCUSTOMPLOT_USE_OPENGL。
+来源与调整记录：third_party/qcustomplot/SOURCE.txt。
+qmake 集成：QT += widgets printsupport serialport，并将 qcustomplot.cpp/h 加入 SOURCES/HEADERS。
+
+已验证的 Qt 工具链
+Qt：C:\Qt\Qt5.14.1\5.14.1\mingw73_64
+编译器：C:\Qt\Qt5.14.1\Tools\mingw730_64
+Qt 5.14.1，MinGW 7.3，64 位。
+PATH 的默认 qmake 指向 MSVC 32 位套件，另有不匹配的 g++，必须显式使用上述匹配 Kit。
+电脑也安装了 MSVC 2017 的其他 Kit，但本次验证使用的是 MinGW 64 位。
+
+离线验证工程与结果
+analysis/qt_probe/qt_probe.pro
+analysis/qt_probe/main.cpp
+analysis/qt_probe/build-output.log
+analysis/qt_probe/probe-result.json
+analysis/qt_probe/build/qt_probe.exe
+
+最近一次编译和运行 exit_code 为 0。
+结果：QCustomPlot 2.1.0；4 个独立控件各添加 1 个模拟点，配置时间刻度与拖动缩放，执行重绘成功；QSerialPort 构造成功。
+qt_charts_used=false，serial_port_opened=false。
+这是离线依赖验证程序，不是最终上位机，也没有真实数据采集。
+
+复现命令（PowerShell，从 analysis/qt_probe 执行）
+$env:PATH = 'C:\Qt\Qt5.14.1\5.14.1\mingw73_64\bin;C:\Qt\Qt5.14.1\Tools\mingw730_64\bin;' + $env:PATH
+& 'C:\Qt\Qt5.14.1\5.14.1\mingw73_64\bin\qmake.exe' qt_probe.pro
+& 'C:\Qt\Qt5.14.1\Tools\mingw730_64\bin\mingw32-make.exe' -j2
+& '.\build\qt_probe.exe'
+
+后续工作建议
+1. 在当前根目录建立正式 Qt Widgets 工程，复用 third_party/qcustomplot；不要将离线探针误当成正式程序。
+2. 实现协议编码/解码、接收缓存、单请求调度、超时、四路温度和有效状态模型。
+3. 实现连接参数、开始/停止采集、四路读数和 2×2 QCustomPlot 图表。
+4. 实现带时间戳的完整历史、采集中和停止后的 CSV 导出。
+5. 实现阈值输入、最大有效温度判断、一次越限一次弹窗与恢复后重报。
+6. 先用离线报文核对正负温、故障、CRC 错误和分段接收，再连接实际四路模块对比旧软件读数。
+7. 验证导出不阻塞采集、停止后可重复导出、故障不误触发超温、持续越限不反复叠加弹窗。
+
+完整分析：analysis/可行性分析.txt。

@@ -1,0 +1,24 @@
+QCustomPlot 2.1.0
+
+Copied from:
+E:\QT_learn\01HUAWEI_Qt_verision\HUAWEI_Multiphysics_Qtver1d92
+
+Files: qcustomplot.h, qcustomplot.cpp
+The original copyright and license notices remain in both files.
+
+Local integration adjustment in qcustomplot.cpp:
+Removed GLUT_DISABLE_ATEXIT_HACK and the unused GL/freeglut.h include.
+No FreeGLUT functions were used by this source. The original project's optional
+OpenGL context adjustment remains; OpenGL is disabled in the NTC probe.
+qcustomplot.h is unchanged.
+
+Original SHA256 values:
+qcustomplot.h   7CF7252CE1962FF8EB5F20BDDDFE963B40AAA7855CAA8C9B68B2D490A560979B
+qcustomplot.cpp 7F161B6D687361D25404D86B5BF8CECF317BEBBA930F5AF8464F00F370683DFF
+
+Integration: add the sources/headers to the Qt target and link Widgets and PrintSupport.
+The four-channel NTC plot plan uses the regular QWidget painter backend.
+QCUSTOMPLOT_USE_OPENGL is not required for this integration.
+Existing .o/.obj and moc outputs from the source project were not copied.
+
+Validation: analysis/qt_probe builds the copied source and creates four independent plots.
