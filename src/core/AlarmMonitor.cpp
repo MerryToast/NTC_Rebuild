@@ -82,4 +82,72 @@ bool AlarmMonitor::evaluate(const Sample &sample, AlarmEvent *event)
     return true;
 }
 
+bool OverTempInterlock::setThresholdTenths(int tenths)
+{
+    m_thresholdTenths = tenths;
+    for (int ch = 0; ch < kChannelCount; ++ch) {
+        const size_t idx = static_cast<size_t>(ch);
+        if (m_hasLastValid[idx])
+            m_latchedChannels[idx] = (m_lastValidTenths[idx] > m_thresholdTenths);
+    }
+    return isActive();
+}
+
+bool OverTempInterlock::evaluateSample(const Sample &sample)
+{
+    for (int ch = 0; ch < kChannelCount; ++ch) {
+        const size_t idx = static_cast<size_t>(ch);
+        const ChannelReading &reading = sample.channels[idx];
+        if (!reading.isValid())
+            continue; // keep existing latch for faulted channels; never latch unused fault channels
+        m_hasLastValid[idx] = true;
+        m_lastValidTenths[idx] = reading.tenths();
+        m_latchedChannels[idx] = (reading.tenths() > m_thresholdTenths);
+    }
+    return isActive();
+}
+
+bool OverTempInterlock::isActive() const
+{
+    for (bool latched : m_latchedChannels) {
+        if (latched)
+            return true;
+    }
+    return false;
+}
+
+QVector<int> OverTempInterlock::latchedChannels() const
+{
+    QVector<int> result;
+    for (int ch = 0; ch < kChannelCount; ++ch) {
+        if (m_latchedChannels[static_cast<size_t>(ch)])
+            result.append(ch);
+    }
+    return result;
+}
+
+bool OverTempInterlock::maxLatchedInfo(int *tenths, int *channel) const
+{
+    bool found = false;
+    int best = 0;
+    int bestCh = -1;
+    for (int ch = 0; ch < kChannelCount; ++ch) {
+        const size_t idx = static_cast<size_t>(ch);
+        if (!m_latchedChannels[idx] || !m_hasLastValid[idx])
+            continue;
+        if (!found || m_lastValidTenths[idx] > best) {
+            best = m_lastValidTenths[idx];
+            bestCh = ch;
+            found = true;
+        }
+    }
+    if (found) {
+        if (tenths)
+            *tenths = best;
+        if (channel)
+            *channel = bestCh;
+    }
+    return found;
+}
+
 } // namespace ntc

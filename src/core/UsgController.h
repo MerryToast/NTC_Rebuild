@@ -10,10 +10,21 @@
 #include <QStringList>
 #include <QThread>
 
+#include <atomic>
 #include <memory>
 
 namespace ntc {
 namespace usg {
+
+struct RfOffResult
+{
+    bool confirmedOff = false;
+    bool transportFailed = false;
+    bool hasRfOutput = false;
+    bool rfOutputOn = false;
+    QString error;
+    QString deviceError;
+};
 
 namespace detail {
 
@@ -34,6 +45,7 @@ struct UsgJob
     int timeoutMs = 2000;
     qint64 frequencyMilliHz = 0;
     qint32 levelCentiDbm = 0;
+    qint32 maxLevelCentiDbm = kDefaultMaxLimitCentiDbm;
     bool rfOutputOn = false;
     bool turnOffRfOnDisconnect = false;
     QString reason;
@@ -43,6 +55,7 @@ struct UsgJobResult
 {
     UsgJob::Type type = UsgJob::Type::ListResources;
     bool ok = false;
+    bool rejected = false;
     bool transportFailed = false;
     QString error;
     QString deviceError;
@@ -53,8 +66,10 @@ struct UsgJobResult
 
     bool hasFrequency = false;
     qint64 frequencyMilliHz = 0;
+    bool levelChecked = false;
     bool hasLevel = false;
     qint32 levelCentiDbm = 0;
+    bool rfOutputChecked = false;
     bool hasRfOutput = false;
     bool rfOutputOn = false;
     QString reason;
@@ -65,14 +80,17 @@ class ScpiWorker : public QObject
     Q_OBJECT
 
 public:
-    explicit ScpiWorker(std::unique_ptr<IScpiBackend> backend = nullptr);
+    explicit ScpiWorker(std::unique_ptr<IScpiBackend> backend = nullptr,
+                        std::shared_ptr<std::atomic<qint32>> sharedMaxLevelCentiDbm = nullptr);
     ~ScpiWorker() override;
 
     void setBackend(std::unique_ptr<IScpiBackend> backend);
+    void setSharedMaxLevelLimit(std::shared_ptr<std::atomic<qint32>> sharedMaxLevelCentiDbm);
 
 public slots:
     void execute(const ntc::usg::detail::UsgJob &job);
-    void shutdownBackend(bool turnOffRfFirst);
+    ntc::usg::RfOffResult turnOffRfAndVerify(bool closeOnTransportFailure);
+    void shutdownBackend(bool turnOffRfFirst, ntc::usg::RfOffResult *outResult = nullptr);
 
 signals:
     void finished(const ntc::usg::detail::UsgJobResult &result);
@@ -87,6 +105,7 @@ private:
     void checkSystemError(UsgJobResult *result);
 
     std::unique_ptr<IScpiBackend> m_backend;
+    std::shared_ptr<std::atomic<qint32>> m_sharedMaxLevelCentiDbm;
 };
 
 } // namespace detail
@@ -109,6 +128,9 @@ public:
         qint32 levelCentiDbm = 0;
         bool hasRfOutput = false;
         bool rfOutputOn = false;
+        bool rfStateUnknown = false;
+        bool disconnectedWithRfOn = false;
+        bool disconnectedConfirmedOff = false;
     };
 
     explicit UsgController(QObject *parent = nullptr);
@@ -136,8 +158,14 @@ public:
     // Preempts queued set/sync jobs and forces RF Out OFF.
     void emergencyRfOff(const QString &reason);
 
+    // Cancels unstarted non-safety jobs and waits for in-flight device commands to settle.
+    void settlePendingDeviceJobs();
+
+    // Settles pending jobs, then sends RF OFF and verifies readback + system error synchronously.
+    RfOffResult turnOffRfBlocking();
+
     // Cleanly stops worker thread on application exit.
-    void shutdown(bool turnOffRfFirst);
+    RfOffResult shutdown(bool turnOffRfFirst);
 
 signals:
     void stateChanged(const ntc::usg::UsgController::State &state);
@@ -165,6 +193,7 @@ private:
     detail::ScpiWorker *m_worker = nullptr;
     State m_state;
     qint32 m_maxLevelCentiDbm = kDefaultMaxLimitCentiDbm;
+    std::shared_ptr<std::atomic<qint32>> m_sharedMaxLevelCentiDbm;
     QList<detail::UsgJob> m_queue;
     bool m_busy = false;
     detail::UsgJob m_activeJob;
@@ -175,6 +204,7 @@ private:
 } // namespace ntc
 
 Q_DECLARE_METATYPE(ntc::usg::UsgController::State)
+Q_DECLARE_METATYPE(ntc::usg::RfOffResult)
 Q_DECLARE_METATYPE(ntc::usg::detail::UsgJob)
 Q_DECLARE_METATYPE(ntc::usg::detail::UsgJobResult)
 

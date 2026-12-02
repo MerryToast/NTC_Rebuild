@@ -3,6 +3,10 @@
 
 #include "AcquisitionController.h"
 #include "AlarmMonitor.h"
+#include "DaqController.h"
+#include "DaqHistory.h"
+#include "DaqTypes.h"
+#include "ExperimentExport.h"
 #include "NtcTypes.h"
 #include "SampleHistory.h"
 #include "UsgController.h"
@@ -21,10 +25,18 @@ class QCheckBox;
 class QComboBox;
 class QDialog;
 class QDoubleSpinBox;
+class QFrame;
+class QGridLayout;
 class QLabel;
+class QLineEdit;
 class QPlainTextEdit;
 class QPushButton;
 class QSpinBox;
+class QStackedWidget;
+class QTabWidget;
+class QTableWidget;
+class QTableWidgetItem;
+class QTimer;
 
 struct ExportResult
 {
@@ -36,6 +48,27 @@ struct ExportResult
     quint64 totalAppended = 0;
 };
 
+struct BatchExportResult
+{
+    bool ntcAttempted = false;
+    bool ntcOk = true;
+    QString ntcPath;
+    QString ntcError;
+    int ntcRows = 0;
+    quint64 ntcSessionId = 0;
+    quint64 ntcTotalAppended = 0;
+    quint64 ntcSliceStartTotal = 0;
+
+    bool daqAttempted = false;
+    bool daqOk = true;
+    QString daqPath;
+    QString daqError;
+    int daqSamples = 0;
+    quint64 daqSessionId = 0;
+    quint64 daqTotalAppended = 0;
+    quint64 daqSliceStartTotal = 0;
+};
+
 class MainWindow : public QMainWindow
 {
     Q_OBJECT
@@ -44,12 +77,20 @@ public:
     explicit MainWindow(QWidget *parent = nullptr);
     ~MainWindow() override;
 
-    // Offline smoke-test hook: feeds a sample through the same path as the
-    // acquisition controller (history, plots, readings, alarm).
+    // Offline smoke-test hooks: feed samples through the same path as controllers.
     void injectSampleForTest(const ntc::Sample &sample) { onSample(sample); }
+    void stopAcquisitionForTest(const QString &reason = QStringLiteral("test")) { stopAcquisition(reason); }
+    void resetDataForTest() { resetData(); }
+    bool isOverTempInterlockActiveForTest() const { return m_interlock.isActive(); }
     const ntc::SampleHistory &history() const { return m_history; }
     QCustomPlot *plot(int channel) const { return m_plots[static_cast<size_t>(channel)]; }
     ntc::usg::UsgController *usgController() const { return m_usg; }
+
+    void injectDaqSampleForTest(const ntc::daq::Sample &sample);
+    const ntc::daq::DaqHistory &daqHistory() const { return m_daqHistory; }
+    QCustomPlot *daqPlot(int channel) const { return m_daqPlots[static_cast<size_t>(channel)]; }
+    ntc::daq::DaqController *daqController() const { return m_daqController; }
+    void setDaqChannelConfigForTest(int channel, const ntc::daq::ChannelConfig &config);
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -77,6 +118,41 @@ private slots:
     void resetView();
     void updateStats();
 
+    // DAQ slots
+    void toggleDaqConnection();
+    void syncDaqMetadata();
+    void toggleDaqAcquisition();
+    void clearDaqData();
+    void exportDaqCsv();
+    void onDaqExportFinished();
+    void onDaqRangeModeChanged();
+    void onDaqTableItemChanged(QTableWidgetItem *item);
+    void onDaqTableRangeComboChanged(int channel);
+
+    void onDaqSample(const ntc::daq::Sample &sample);
+    void onDaqRequestTimedOut(qint64 timestampMs, int utcOffsetSec);
+    void onDaqDeviceException(quint8 functionCode, quint8 exceptionCode);
+    void onDaqModuleInfoUpdated(const ntc::daq::ModuleInfo &info);
+    void onDaqRangesUpdated(bool ok);
+    void onDaqMetadataSyncFinished(bool rangesOk, const QString &summary);
+    void onDaqAcquisitionFailure(const QString &message);
+    void onDaqRunningChanged(bool running);
+    void onDaqSerialError(QSerialPort::SerialPortError error);
+    void onDaqBytesSent(const QByteArray &bytes);
+    void onDaqBytesReceived(const QByteArray &bytes);
+    void onDaqPlotXRangeChanged(const QCPRange &range);
+    void onDaqUserPlotInteraction();
+    void resetDaqView();
+    void flushDaqReplot();
+    void updateDaqStats();
+
+    // Experiment bar slots
+    void startAllAcquisitions();
+    void stopAllAcquisitions();
+    void exportExperimentCsv();
+    void onBatchExportFinished();
+
+    // USG slots
     void refreshUsgResources();
     void toggleUsgConnection();
     void syncUsgStatus();
@@ -108,24 +184,32 @@ private:
     };
 
     QWidget *buildControlPanel();
+    QWidget *buildDaqControlPanel();
     QWidget *buildUsgToolbar();
+    QWidget *buildExperimentBar();
     QWidget *buildPlotArea();
+    QWidget *buildDaqPage();
     QWidget *buildLogPanel();
     void setupPlot(int channel, QCustomPlot *plot);
+    void setupDaqPlot(int channel, QCustomPlot *plot);
 
     void loadSettings();
     void restoreWindowGeometry();
     void saveSettings() const;
     void updateUiState();
+    void updateDaqUiState();
+    void updateExperimentUiState();
     void updateUsgUiState();
     void configureFreqSpinForUnit(int unitIndex);
     void syncFreqSpinFromMilliHz(qint64 milliHz);
     qint64 currentTargetFreqMilliHz() const;
     void updateHistoryLabel();
+    void updateDaqHistoryLabel();
     void updateAlarmStateLabel();
     void updateThresholdLines();
     void updateMaxLabel(const ntc::Sample *sample);
-    void evaluateOverTempInterlock(int maxTenths, int maxChannel);
+    QString buildInterlockReason() const;
+    void enforceOverTempInterlock(bool newlyActive);
     void setChannelDisplay(int channel, const QString &value, ChannelState state);
     void appendPlotGap(double key);
     void trimChannelGraph(int channel);
@@ -140,14 +224,44 @@ private:
     void closePort();
     void resetData();
 
+    // DAQ UI helpers
+    void initDaqTable();
+    void syncDaqTableFromConfig();
+    void updateDaqRangeColumnDisplay();
+    void updateDaqTableRowFromReading(const ntc::daq::ChannelReading &reading);
+    void updateDaqTableStatusAll(const QString &text, const QColor &bg, const QColor &fg);
+    void updateDaqPlotTitle(int channel, const QString &statusSuffix = QString());
+    void rebuildDaqPlotLayout();
+    void scheduleDaqReplot(bool immediate = false);
+    void appendDaqPlotGap(double key);
+    void trimDaqChannelGraph(int channel);
+    void recomputeDaqAllTimeRange(int channel);
+    void clearDaqPlots();
+    void updateDaqFollowRange();
+    void replotDaqVisible();
+    void stopDaqAcquisition(const QString &reason);
+    void closeDaqPort();
+    void resetDaqData();
+    void updateStatusBarLabels();
+
     int unexportedRowCount() const;
     bool hasUnexportedData() const;
+    int unexportedDaqRowCount() const;
+    bool hasUnexportedDaqData() const;
+    bool isAnyExportRunning() const;
     double windowSeconds() const;
+    double daqWindowSeconds() const;
     ntc::AcquisitionController::Config currentConfig() const;
+    ntc::daq::DaqController::Config currentDaqConfig() const;
     static QString formatLocalTime(qint64 timestampMs);
+    static QString formatShortTime(qint64 timestampMs);
     static QString formatTenths(int tenths);
 
-    // connection widgets
+    // top-level containers
+    QStackedWidget *m_controlStack = nullptr;
+    QTabWidget *m_mainTabs = nullptr;
+
+    // NTC connection widgets
     QComboBox *m_portCombo = nullptr;
     QPushButton *m_refreshPortsButton = nullptr;
     QComboBox *m_baudCombo = nullptr;
@@ -157,31 +271,75 @@ private:
     QSpinBox *m_stationSpin = nullptr;
     QPushButton *m_connectButton = nullptr;
 
-    // acquisition widgets
+    // NTC acquisition widgets
     QSpinBox *m_periodSpin = nullptr;
     QSpinBox *m_timeoutSpin = nullptr;
     QPushButton *m_startButton = nullptr;
     QPushButton *m_clearButton = nullptr;
 
-    // alarm widgets
+    // NTC alarm widgets
     QDoubleSpinBox *m_thresholdSpin = nullptr;
     QCheckBox *m_alarmEnabledCheck = nullptr;
     QLabel *m_alarmStateLabel = nullptr;
     QLabel *m_maxLabel = nullptr;
 
-    // export widgets
+    // NTC export widgets
     QLabel *m_historyLabel = nullptr;
     QPushButton *m_exportButton = nullptr;
 
-    // view widgets
+    // NTC view widgets
     QComboBox *m_windowCombo = nullptr;
     QCheckBox *m_followCheck = nullptr;
     QPushButton *m_resetViewButton = nullptr;
 
-    // plots
+    // NTC plots
     std::array<QCustomPlot *, ntc::kChannelCount> m_plots{};
     std::array<QLabel *, ntc::kChannelCount> m_channelLabels{};
     std::array<QCPItemStraightLine *, ntc::kChannelCount> m_thresholdLines{};
+
+    // DAQ connection widgets
+    QComboBox *m_daqPortCombo = nullptr;
+    QPushButton *m_daqRefreshPortsButton = nullptr;
+    QComboBox *m_daqBaudCombo = nullptr;
+    QComboBox *m_daqDataBitsCombo = nullptr;
+    QComboBox *m_daqParityCombo = nullptr;
+    QComboBox *m_daqStopBitsCombo = nullptr;
+    QSpinBox *m_daqStationSpin = nullptr;
+    QPushButton *m_daqConnectButton = nullptr;
+    QPushButton *m_daqSyncButton = nullptr;
+    QLabel *m_daqModuleInfoLabel = nullptr;
+
+    // DAQ acquisition widgets
+    QSpinBox *m_daqPeriodSpin = nullptr;
+    QSpinBox *m_daqTimeoutSpin = nullptr;
+    QComboBox *m_daqRangeModeCombo = nullptr;
+    QPushButton *m_daqStartButton = nullptr;
+    QPushButton *m_daqClearButton = nullptr;
+
+    // DAQ export widgets
+    QLabel *m_daqHistoryLabel = nullptr;
+    QPushButton *m_daqExportButton = nullptr;
+
+    // DAQ view widgets
+    QComboBox *m_daqWindowCombo = nullptr;
+    QCheckBox *m_daqFollowCheck = nullptr;
+    QPushButton *m_daqResetViewButton = nullptr;
+
+    // DAQ overview table & plot grid
+    QTableWidget *m_daqTable = nullptr;
+    std::array<QComboBox *, ntc::daq::kChannelCount> m_daqRangeCombos{};
+    QWidget *m_daqPlotContainer = nullptr;
+    QGridLayout *m_daqPlotGrid = nullptr;
+    QLabel *m_daqEmptyPlotsLabel = nullptr;
+    std::array<QFrame *, ntc::daq::kChannelCount> m_daqPlotCells{};
+    std::array<QLabel *, ntc::daq::kChannelCount> m_daqPlotTitles{};
+    std::array<QCustomPlot *, ntc::daq::kChannelCount> m_daqPlots{};
+
+    // Experiment shortcut bar
+    QLineEdit *m_expPrefixEdit = nullptr;
+    QPushButton *m_expStartAllButton = nullptr;
+    QPushButton *m_expStopAllButton = nullptr;
+    QPushButton *m_expExportAllButton = nullptr;
 
     // log
     QCheckBox *m_logEnabledCheck = nullptr;
@@ -206,29 +364,40 @@ private:
 
     // status bar
     QLabel *m_connectionLabel = nullptr;
+    QLabel *m_daqConnectionLabel = nullptr;
     QLabel *m_statsLabel = nullptr;
 
     QSerialPort *m_serial = nullptr;
     ntc::AcquisitionController *m_controller = nullptr;
+    QSerialPort *m_daqSerial = nullptr;
+    ntc::daq::DaqController *m_daqController = nullptr;
     ntc::usg::UsgController *m_usg = nullptr;
+
     ntc::SampleHistory m_history;
+    ntc::daq::DaqHistory m_daqHistory;
+    ntc::ExperimentSessionTracker m_expSession;
     ntc::AlarmMonitor m_alarm;
     QPointer<QDialog> m_alarmBox;
     QPointer<QLabel> m_alarmDialogLabel;
 
     QFutureWatcher<ExportResult> m_exportWatcher;
+    QFutureWatcher<ExportResult> m_daqExportWatcher;
+    QFutureWatcher<BatchExportResult> m_batchExportWatcher;
     quint64 m_exportedTotalAppended = 0;
+    quint64 m_daqExportedTotalAppended = 0;
     QString m_lastExportDir;
 
     int m_usgFreqUnitIndex = 2; // MHz
     qint64 m_usgTargetFreqMilliHz = ntc::usg::kDefaultFreqMilliHz;
-    bool m_overTempActive = false;
-    bool m_hasLatestValidMax = false;
-    int m_latestMaxTenths = 0;
-    int m_latestMaxChannel = -1;
+    ntc::OverTempInterlock m_interlock;
+    bool m_usgWasConnectedForInterlock = false;
+    bool m_usgWasRfOnForInterlock = false;
     bool m_settingsLoaded = false;
     bool m_acqErrorHandledInStart = false;
+    bool m_daqErrorHandledInStart = false;
     bool m_closePromptOpen = false;
+    qint64 m_lastNtcSampleMs = -1;
+    qint64 m_lastDaqSampleMs = -1;
 
     double m_lastKey = 0.0;
     bool m_hasPlotData = false;
@@ -237,6 +406,18 @@ private:
     std::array<double, ntc::kChannelCount> m_allTimeMax{};
     std::array<bool, ntc::kChannelCount> m_hasAllTimeRange{};
     std::array<bool, ntc::kChannelCount> m_allTimeRangeDirty{};
+
+    ntc::daq::ChannelConfigArray m_daqChannelConfigs;
+    bool m_updatingDaqTable = false;
+    QTimer *m_daqReplotTimer = nullptr;
+    bool m_daqReplotPending = false;
+    double m_daqLastKey = 0.0;
+    bool m_daqHasPlotData = false;
+    bool m_daqSyncingRange = false;
+    std::array<double, ntc::daq::kChannelCount> m_daqAllTimeMin{};
+    std::array<double, ntc::daq::kChannelCount> m_daqAllTimeMax{};
+    std::array<bool, ntc::daq::kChannelCount> m_daqHasAllTimeRange{};
+    std::array<bool, ntc::daq::kChannelCount> m_daqAllTimeRangeDirty{};
 };
 
 #endif // MAIN_WINDOW_H

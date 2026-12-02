@@ -30,6 +30,8 @@ public:
         int periodMs = 1000;
         int timeoutMs = 500;
         bool acceptLegacyBroadcastReply = true;
+        int baudRate = 0;    // 0 = unspecified (virtual/offline tests)
+        int bitsPerByte = 10;
     };
 
     struct Stats
@@ -56,6 +58,7 @@ public:
     Config config() const { return m_config; }
 
     // Validates configuration; returns false and fills error on failure.
+    static int minimumWireTimeoutMs(int baudRate, int bitsPerByte = 10);
     static bool validateConfig(const Config &config, QString *error);
 
     bool start(QString *error = nullptr);
@@ -83,10 +86,14 @@ private slots:
     void onTick();
     void onReadyRead();
     void onResponseTimeout();
+    void onDrainTimeout();
 
 private:
     void discardPendingInput();
     void handleFrame(const protocol::ParsedFrame &frame);
+    void processVerifiedFrame(const protocol::ParsedFrame &frame, const QDateTime &timestamp);
+    void abortRecoveryAsAmbiguous(const QDateTime &timestamp);
+    void resetRecoveryState();
     void syncParserStats();
     void finishWaiting();
 
@@ -96,11 +103,21 @@ private:
     protocol::ResponseParser m_parser;
     QTimer m_periodTimer;
     QTimer m_timeoutTimer;
+    QTimer m_drainTimer;
     QElapsedTimer m_requestElapsed;
     std::function<QDateTime()> m_clock;
     quint64 m_staleBytes = 0;
     bool m_running = false;
     bool m_waiting = false;
+    bool m_drainingAfterTimeout = false;
+    bool m_verifyNextReply = false;
+    bool m_awaitingQuietCommit = false;
+    bool m_hasPendingReply = false;
+    bool m_replyAmbiguous = false;
+    int m_drainExtensions = 0;
+    protocol::ParsedFrame m_pendingReplyFrame;
+    QDateTime m_pendingReplyTime;
+    qint64 m_pendingReplyLatencyMs = -1;
 };
 
 } // namespace ntc
