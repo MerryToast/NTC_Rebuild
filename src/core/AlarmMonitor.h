@@ -5,6 +5,8 @@
 
 #include <QVector>
 
+#include <array>
+
 namespace ntc {
 
 struct AlarmEvent
@@ -47,6 +49,30 @@ private:
     int m_thresholdTenths = kDefaultThresholdTenths;
     bool m_enabled = true;
     bool m_latched = false;
+};
+
+// Per-channel safety interlock latch for USG RF Out:
+//  - latches a channel when its valid temperature exceeds threshold;
+//  - preserves the latch if that channel later reports SensorFault (0xEC78);
+//  - clears the channel latch only when that channel returns valid <= threshold
+//    (or threshold is raised above its last valid reading);
+//  - channels that are always SensorFault never latch.
+class OverTempInterlock
+{
+public:
+    bool setThresholdTenths(int tenths);
+    int thresholdTenths() const { return m_thresholdTenths; }
+
+    bool evaluateSample(const Sample &sample);
+    bool isActive() const;
+    QVector<int> latchedChannels() const;
+    bool maxLatchedInfo(int *tenths, int *channel) const;
+
+private:
+    int m_thresholdTenths = AlarmMonitor::kDefaultThresholdTenths;
+    std::array<bool, kChannelCount> m_latchedChannels{};
+    std::array<bool, kChannelCount> m_hasLastValid{};
+    std::array<int, kChannelCount> m_lastValidTenths{};
 };
 
 } // namespace ntc
