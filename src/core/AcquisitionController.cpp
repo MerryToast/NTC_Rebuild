@@ -9,13 +9,17 @@ AcquisitionController::AcquisitionController(QObject *parent)
     : QObject(parent)
     , m_periodTimer(this)
     , m_timeoutTimer(this)
+    , m_drainTimer(this)
     , m_clock([] { return QDateTime::currentDateTime(); })
 {
     m_periodTimer.setTimerType(Qt::PreciseTimer);
     m_timeoutTimer.setTimerType(Qt::PreciseTimer);
     m_timeoutTimer.setSingleShot(true);
+    m_drainTimer.setTimerType(Qt::PreciseTimer);
+    m_drainTimer.setSingleShot(true);
     connect(&m_periodTimer, &QTimer::timeout, this, &AcquisitionController::onTick);
     connect(&m_timeoutTimer, &QTimer::timeout, this, &AcquisitionController::onResponseTimeout);
+    connect(&m_drainTimer, &QTimer::timeout, this, &AcquisitionController::onDrainTimeout);
 }
 
 void AcquisitionController::setDevice(QIODevice *device)
@@ -38,6 +42,7 @@ void AcquisitionController::setConfig(const Config &config)
         m_timeoutTimer.stop();
         m_waiting = false;
     }
+    resetRecoveryState();
     m_parser.configure(m_config.station, static_cast<quint16>(kChannelCount),
                        m_config.acceptLegacyBroadcastReply);
     if (m_running) {
@@ -51,6 +56,16 @@ void AcquisitionController::setConfig(const Config &config)
     }
 }
 
+int AcquisitionController::minimumWireTimeoutMs(int baudRate, int bitsPerByte)
+{
+    if (baudRate <= 0)
+        return 10;
+    const int bits = qBound(9, bitsPerByte, 12);
+    // 8-byte request + 13-byte response + ~4-byte Modbus RTU inter-frame gap + 10 ms turnaround margin.
+    const qint64 wireMs = (25LL * bits * 1000LL + baudRate - 1) / baudRate;
+    return qMax(10, static_cast<int>(wireMs + 10));
+}
+
 bool AcquisitionController::validateConfig(const Config &config, QString *error)
 {
     QString message;
@@ -60,6 +75,10 @@ bool AcquisitionController::validateConfig(const Config &config, QString *error)
         message = tr("采集周期不能小于 50 ms");
     else if (config.timeoutMs < 10)
         message = tr("响应超时不能小于 10 ms");
+    else if (config.baudRate > 0 && config.timeoutMs < minimumWireTimeoutMs(config.baudRate, config.bitsPerByte))
+        message = tr("波特率 %1 bps 下，响应超时至少需 %2 ms（含帧传输与轮询间隙）")
+                      .arg(config.baudRate)
+                      .arg(minimumWireTimeoutMs(config.baudRate, config.bitsPerByte));
     else if (config.timeoutMs >= config.periodMs)
         message = tr("响应超时（%1 ms）必须小于采集周期（%2 ms）")
                       .arg(config.timeoutMs)
@@ -89,6 +108,7 @@ bool AcquisitionController::start(QString *error)
     }
     m_parser.configure(m_config.station, static_cast<quint16>(kChannelCount),
                        m_config.acceptLegacyBroadcastReply);
+    resetRecoveryState();
     m_waiting = false;
     m_running = true;
     emit runningChanged(true);
@@ -112,11 +132,23 @@ void AcquisitionController::stop()
     const bool wasRunning = m_running;
     m_periodTimer.stop();
     m_timeoutTimer.stop();
+    resetRecoveryState();
     m_waiting = false;
     m_running = false;
     m_parser.reset();
     if (wasRunning)
         emit runningChanged(false);
+}
+
+void AcquisitionController::resetRecoveryState()
+{
+    m_drainTimer.stop();
+    m_drainingAfterTimeout = false;
+    m_verifyNextReply = false;
+    m_awaitingQuietCommit = false;
+    m_hasPendingReply = false;
+    m_replyAmbiguous = false;
+    m_drainExtensions = 0;
 }
 
 void AcquisitionController::resetStats()
@@ -154,7 +186,35 @@ void AcquisitionController::onTick()
         emit failure(tr("串口已关闭，采集停止"));
         return;
     }
-    if (m_waiting) {
+    if (m_awaitingQuietCommit) {
+        bool lateTraffic = (m_parser.bufferedBytes() > 0);
+        if (m_device->bytesAvailable() > 0) {
+            const QByteArray extra = m_device->readAll();
+            if (!extra.isEmpty()) {
+                emit bytesReceived(extra);
+                m_stats.unsolicitedBytes += static_cast<quint64>(extra.size());
+                m_parser.feed(extra);
+                lateTraffic = true;
+            }
+        }
+        if (lateTraffic) {
+            m_stats.unsolicitedBytes += static_cast<quint64>(m_pendingReplyFrame.raw.size());
+            abortRecoveryAsAmbiguous(m_clock());
+            return;
+        }
+        m_awaitingQuietCommit = false;
+        m_verifyNextReply = false;
+        m_hasPendingReply = false;
+        m_replyAmbiguous = false;
+        m_stats.lastLatencyMs = m_pendingReplyLatencyMs;
+        processVerifiedFrame(m_pendingReplyFrame, m_pendingReplyTime);
+        syncParserStats();
+        emit statsChanged();
+        if (!m_running)
+            return;
+    }
+
+    if (m_waiting || m_drainingAfterTimeout) {
         ++m_stats.skippedTicks;
         emit statsChanged();
         return;
@@ -162,6 +222,8 @@ void AcquisitionController::onTick()
 
     discardPendingInput();
     m_parser.reset();
+    m_hasPendingReply = false;
+    m_replyAmbiguous = false;
 
     const QByteArray request =
         protocol::buildReadRequest(m_config.station, m_config.startRegister,
@@ -200,9 +262,32 @@ void AcquisitionController::onReadyRead()
         return;
     emit bytesReceived(data);
 
-    if (!m_running || !m_waiting) {
+    if (!m_running) {
+        m_stats.unsolicitedBytes += static_cast<quint64>(data.size());
+        emit statsChanged();
+        return;
+    }
+
+    if (m_awaitingQuietCommit) {
+        m_stats.unsolicitedBytes += static_cast<quint64>(data.size());
+        const QVector<protocol::ParsedFrame> frames = m_parser.feed(data);
+        if (!frames.isEmpty()) {
+            m_stats.unsolicitedBytes += static_cast<quint64>(m_pendingReplyFrame.raw.size());
+            abortRecoveryAsAmbiguous(m_clock());
+            return;
+        }
+        syncParserStats();
+        emit statsChanged();
+        return;
+    }
+
+    if (!m_waiting) {
         // Late reply after a timeout, or noise: never attribute it to a sample.
         m_stats.unsolicitedBytes += static_cast<quint64>(data.size());
+        if (m_drainingAfterTimeout && m_drainExtensions < 2) {
+            ++m_drainExtensions;
+            m_drainTimer.start(m_config.timeoutMs);
+        }
         emit statsChanged();
         return;
     }
@@ -211,6 +296,25 @@ void AcquisitionController::onReadyRead()
     for (const protocol::ParsedFrame &frame : frames) {
         if (!m_waiting) {
             m_stats.unsolicitedBytes += static_cast<quint64>(frame.raw.size());
+            continue;
+        }
+        if (m_verifyNextReply) {
+            if (m_replyAmbiguous) {
+                m_stats.unsolicitedBytes += static_cast<quint64>(frame.raw.size());
+                continue;
+            }
+            if (!m_hasPendingReply) {
+                m_hasPendingReply = true;
+                m_pendingReplyFrame = frame;
+                m_pendingReplyTime = m_clock();
+                m_pendingReplyLatencyMs = m_requestElapsed.isValid() ? m_requestElapsed.elapsed() : -1;
+            } else {
+                // Multiple valid frames within one post-timeout response window: attribution is ambiguous.
+                m_stats.unsolicitedBytes +=
+                    static_cast<quint64>(m_pendingReplyFrame.raw.size() + frame.raw.size());
+                m_hasPendingReply = false;
+                m_replyAmbiguous = true;
+            }
             continue;
         }
         handleFrame(frame);
@@ -229,7 +333,12 @@ void AcquisitionController::finishWaiting()
 void AcquisitionController::handleFrame(const protocol::ParsedFrame &frame)
 {
     finishWaiting();
+    processVerifiedFrame(frame, m_clock());
+}
 
+void AcquisitionController::processVerifiedFrame(const protocol::ParsedFrame &frame,
+                                                 const QDateTime &timestamp)
+{
     if (frame.kind == protocol::ParsedFrame::Kind::Exception) {
         ++m_stats.exceptions;
         emit deviceException(frame.exceptionCode);
@@ -238,10 +347,9 @@ void AcquisitionController::handleFrame(const protocol::ParsedFrame &frame)
     if (frame.registers.size() != kChannelCount)
         return;
 
-    const QDateTime now = m_clock();
     Sample sample;
-    sample.timestampMs = now.toMSecsSinceEpoch();
-    sample.utcOffsetSec = now.offsetFromUtc();
+    sample.timestampMs = timestamp.toMSecsSinceEpoch();
+    sample.utcOffsetSec = timestamp.offsetFromUtc();
     for (int i = 0; i < kChannelCount; ++i)
         sample.channels[static_cast<size_t>(i)] = protocol::decodeRegister(frame.registers.at(i));
 
@@ -249,18 +357,49 @@ void AcquisitionController::handleFrame(const protocol::ParsedFrame &frame)
     emit sampleReady(sample);
 }
 
+void AcquisitionController::abortRecoveryAsAmbiguous(const QDateTime &timestamp)
+{
+    m_timeoutTimer.stop();
+    m_waiting = false;
+    m_awaitingQuietCommit = false;
+    m_hasPendingReply = false;
+    m_replyAmbiguous = false;
+    m_staleBytes += static_cast<quint64>(m_parser.bufferedBytes());
+    m_parser.reset();
+    ++m_stats.timeouts;
+    m_drainingAfterTimeout = true;
+    m_verifyNextReply = true;
+    m_drainExtensions = 0;
+    m_drainTimer.start(m_config.timeoutMs);
+    syncParserStats();
+    emit statsChanged();
+    emit requestTimedOut(timestamp.toMSecsSinceEpoch(), timestamp.offsetFromUtc());
+}
+
 void AcquisitionController::onResponseTimeout()
 {
     if (!m_waiting)
         return;
-    m_waiting = false;
-    m_staleBytes += static_cast<quint64>(m_parser.bufferedBytes());
+
+    if (m_verifyNextReply && m_hasPendingReply && !m_replyAmbiguous) {
+        // Keep watching the bus until the next poll tick to catch replies arriving after timeoutMs.
+        m_waiting = false;
+        m_awaitingQuietCommit = true;
+        return;
+    }
+
+    abortRecoveryAsAmbiguous(m_clock());
+}
+
+void AcquisitionController::onDrainTimeout()
+{
+    m_drainingAfterTimeout = false;
+    if (!m_running)
+        return;
+    discardPendingInput();
     m_parser.reset();
-    ++m_stats.timeouts;
-    const QDateTime now = m_clock();
     syncParserStats();
     emit statsChanged();
-    emit requestTimedOut(now.toMSecsSinceEpoch(), now.offsetFromUtc());
 }
 
 void AcquisitionController::syncParserStats()
