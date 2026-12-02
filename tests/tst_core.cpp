@@ -2,6 +2,7 @@
 #include "AcquisitionController.h"
 #include "AlarmMonitor.h"
 #include "CsvExporter.h"
+#include "DaqAlarmMonitor.h"
 #include "DaqController.h"
 #include "DaqCsvExporter.h"
 #include "DaqHistory.h"
@@ -22,10 +23,12 @@
 #include <QTemporaryDir>
 #include <QThread>
 #include <QTimer>
+#include <QWaitCondition>
 #include <QtTest>
 
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 
 using namespace ntc;
@@ -204,6 +207,9 @@ private slots:
     void usgRfUnknownPreservedAcrossReconnectFailure();
     void usgMaxLevelLoweredDuringRfOnRejected();
     void usgDisconnectKeepOnStatePreserved();
+    void usgEmergencyOffCancelsInFlightRfOn();
+    void usgVerifyRfOutputStatusAndUnknownOnFailure();
+    void daqAndNtcInterlockThresholdChangeAlarmEvent();
 
     // ---- experiment export & session ------------------------------------
     void experimentExportConflictAndNumbering();
@@ -221,6 +227,8 @@ private slots:
     void daqAutoSyncTransitionsBeforeSignal();
     void daqHistoryAndLongTableCsv();
     void daqHistoryChunkedStorageAndEviction();
+    void daqAlarmDefaultThresholdAndTrigger();
+    void daqOverLimitInterlockLatchAndClearRules();
 };
 
 // ---------------------------------------------------------------- protocol
@@ -722,6 +730,8 @@ namespace {
 struct FakeUsgDeviceState
 {
     QMutex mutex;
+    QWaitCondition levelQueryPausedCv;
+    QWaitCondition levelQueryResumeCv;
     QString idn = QStringLiteral("UNI-TREND,USG3045M,SN123456,V1.02");
     qint64 freqMilliHz = 100000000LL * 1000LL;
     qint32 levelCentiDbm = -1000;
@@ -730,6 +740,9 @@ struct FakeUsgDeviceState
     bool failRfOffWrite = false;
     bool stickRfOn = false;
     bool returnBogusLevel = false;
+    bool returnBogusRfState = false;
+    bool pauseOnLevelQuery = false;
+    bool pausedInLevelQuery = false;
     int delayMs = 0;
     QVector<QByteArray> commands;
 };
@@ -826,10 +839,20 @@ public:
         } else if (cmd == ":SOURce:FREQuency:CW?") {
             *response = QByteArray::number(static_cast<double>(m_shared->freqMilliHz) / 1000.0, 'f', 3);
         } else if (cmd == ":SOURce:POWer:LEVel:IMMediate:AMPLitude?") {
+            if (m_shared->pauseOnLevelQuery) {
+                m_shared->pausedInLevelQuery = true;
+                m_shared->levelQueryPausedCv.wakeAll();
+                while (m_shared->pauseOnLevelQuery) {
+                    if (!m_shared->levelQueryResumeCv.wait(&m_shared->mutex, 3000))
+                        break;
+                }
+                m_shared->pausedInLevelQuery = false;
+            }
             *response = m_shared->returnBogusLevel ? QByteArray("87.00")
                                                    : usg::formatCentiDbm(m_shared->levelCentiDbm).toLatin1();
         } else if (cmd == ":SOURce:OUTPut:STATe?") {
-            *response = m_shared->rfOn ? "1" : "0";
+            *response = m_shared->returnBogusRfState ? QByteArray("UNKNOWN")
+                                                     : (m_shared->rfOn ? QByteArray("1") : QByteArray("0"));
         } else if (cmd == ":SYSTem:ERRor?") {
             *response = "0,\"No error\"";
         } else {
@@ -2406,6 +2429,353 @@ void TstCore::daqAutoSyncTransitionsBeforeSignal()
 
     ctl.stop();
     QVERIFY(!ctl.isRunning());
+}
+
+void TstCore::daqAlarmDefaultThresholdAndTrigger()
+{
+    daq::DaqAlarmMonitor mon;
+    QCOMPARE(mon.threshold(), 200.0);
+    QVERIFY(mon.isEnabled());
+    QVERIFY(!mon.isLatched());
+
+    auto makeDaqSample = [](qint64 ms, double v0, double v1,
+                            daq::ChannelStatus s0 = daq::ChannelStatus::Valid,
+                            daq::ChannelStatus s1 = daq::ChannelStatus::Valid) {
+        daq::Sample s;
+        s.timestampMs = ms;
+        s.utcOffsetSec = 8 * 3600;
+        for (int ch = 0; ch < daq::kChannelCount; ++ch) {
+            auto &r = s.channels[static_cast<size_t>(ch)];
+            r.channel = ch;
+            r.name = QStringLiteral("IN%1").arg(ch);
+            r.status = daq::ChannelStatus::Disabled;
+        }
+        s.channels[0].status = s0;
+        s.channels[0].name = QStringLiteral("试样温度");
+        s.channels[0].unit = QStringLiteral("℃");
+        s.channels[0].value = v0;
+        s.channels[1].status = s1;
+        s.channels[1].unit = QStringLiteral("℃");
+        s.channels[1].value = v1;
+        return s;
+    };
+
+    daq::AlarmEvent ev;
+    // Equal to threshold must NOT trigger (strictly greater).
+    QVERIFY(!mon.evaluate(makeDaqSample(1000, 200.0, 110.0), &ev));
+    QVERIFY(!mon.isLatched());
+
+    // Disabled / UnknownRange / NaN must be ignored even if numeric value > threshold.
+    QVERIFY(!mon.evaluate(makeDaqSample(1500, 250.0, 300.0, daq::ChannelStatus::Disabled, daq::ChannelStatus::UnknownRange), &ev));
+    QVERIFY(!mon.evaluate(makeDaqSample(1600, std::numeric_limits<double>::quiet_NaN(), 180.0), &ev));
+    QVERIFY(!mon.isLatched());
+
+    // Strictly greater triggers once and latches.
+    QVERIFY(mon.evaluate(makeDaqSample(2000, 200.1, 205.5), &ev));
+    QVERIFY(mon.isLatched());
+    QCOMPARE(ev.maxChannel, 1);
+    QCOMPARE(ev.maxValue, 205.5);
+    QCOMPARE(ev.exceededChannels, QVector<int>({0, 1}));
+
+    // While still above threshold, stays latched and does not re-fire.
+    QVERIFY(!mon.evaluate(makeDaqSample(3000, 210.0, 150.0), &ev));
+    QVERIFY(mon.isLatched());
+
+    // All-invalid sample preserves latch.
+    QVERIFY(!mon.evaluate(makeDaqSample(3500, 10.0, 10.0, daq::ChannelStatus::UnknownRange, daq::ChannelStatus::Disabled), &ev));
+    QVERIFY(mon.isLatched());
+
+    // Cooled <= threshold re-arms; next excursion fires again.
+    QVERIFY(!mon.evaluate(makeDaqSample(4000, 200.0, 199.9), &ev));
+    QVERIFY(!mon.isLatched());
+    QVERIFY(mon.evaluate(makeDaqSample(5000, 201.0, 100.0), &ev));
+    QVERIFY(mon.isLatched());
+
+    // Threshold change and enable toggle re-arm.
+    mon.setThreshold(210.0);
+    QVERIFY(!mon.isLatched());
+    QVERIFY(mon.evaluate(makeDaqSample(6000, 215.0, 100.0), &ev));
+    QVERIFY(mon.isLatched());
+    mon.setEnabled(false);
+    QVERIFY(!mon.isLatched());
+    QVERIFY(!mon.evaluate(makeDaqSample(7000, 250.0, 100.0), &ev));
+    mon.setEnabled(true);
+    QVERIFY(mon.evaluate(makeDaqSample(8000, 250.0, 100.0), &ev));
+}
+
+void TstCore::daqOverLimitInterlockLatchAndClearRules()
+{
+    daq::DaqOverLimitInterlock interlock;
+    QCOMPARE(interlock.threshold(), 200.0);
+    QVERIFY(interlock.isEnabled());
+    QVERIFY(!interlock.isActive());
+
+    auto makeDaqSample = [](double v0, double v1,
+                            daq::ChannelStatus s0 = daq::ChannelStatus::Valid,
+                            daq::ChannelStatus s1 = daq::ChannelStatus::Valid) {
+        daq::Sample s;
+        for (int ch = 0; ch < daq::kChannelCount; ++ch) {
+            auto &r = s.channels[static_cast<size_t>(ch)];
+            r.channel = ch;
+            r.name = QStringLiteral("IN%1").arg(ch);
+            r.status = daq::ChannelStatus::Disabled;
+        }
+        s.channels[0].status = s0;
+        s.channels[0].name = QStringLiteral("试样A");
+        s.channels[0].unit = QStringLiteral("℃");
+        s.channels[0].value = v0;
+        s.channels[1].status = s1;
+        s.channels[1].name = QStringLiteral("试样B");
+        s.channels[1].unit = QStringLiteral("℃");
+        s.channels[1].value = v1;
+        return s;
+    };
+
+    // Latch CH0 only.
+    QVERIFY(interlock.evaluateSample(makeDaqSample(205.0, 110.0)));
+    QVERIFY(interlock.isActive());
+    QCOMPARE(interlock.latchedChannels(), QVector<int>({0}));
+
+    // UnknownRange / CommTimeout / DeviceException preserve latch.
+    QVERIFY(interlock.evaluateSample(makeDaqSample(0.0, 100.0, daq::ChannelStatus::UnknownRange, daq::ChannelStatus::Valid)));
+    QVERIFY(interlock.evaluateSample(makeDaqSample(0.0, 100.0, daq::ChannelStatus::CommTimeout, daq::ChannelStatus::Valid)));
+    QVERIFY(interlock.evaluateSample(makeDaqSample(0.0, 100.0, daq::ChannelStatus::DeviceException, daq::ChannelStatus::Valid)));
+    QVERIFY(interlock.isActive());
+
+    double maxVal = 0.0;
+    int maxCh = -1;
+    QString maxName;
+    QString maxUnit;
+    QVERIFY(interlock.maxLatchedInfo(&maxVal, &maxCh, &maxName, &maxUnit));
+    QCOMPARE(maxVal, 205.0);
+    QCOMPARE(maxCh, 0);
+    QCOMPARE(maxName, QStringLiteral("试样A"));
+    QCOMPARE(maxUnit, QStringLiteral("℃"));
+
+    // Raising threshold above last valid clears; lowering re-latches.
+    QVERIFY(!interlock.setThreshold(210.0));
+    QVERIFY(!interlock.isActive());
+    QVERIFY(interlock.setThreshold(200.0));
+    QVERIFY(interlock.isActive());
+
+    // Disabling channel clears only that channel.
+    QVERIFY(interlock.evaluateSample(makeDaqSample(205.0, 220.0)));
+    QCOMPARE(interlock.latchedChannels(), QVector<int>({0, 1}));
+    QVERIFY(interlock.setChannelEnabled(0, false));
+    QCOMPARE(interlock.latchedChannels(), QVector<int>({1}));
+
+    // ChannelStatus::Disabled clears CH1.
+    QVERIFY(!interlock.evaluateSample(makeDaqSample(0.0, 0.0, daq::ChannelStatus::Disabled, daq::ChannelStatus::Disabled)));
+    QVERIFY(!interlock.isActive());
+
+    // setEnabled(false) clears latches and cached values so re-enabling does not re-latch on stale data.
+    QVERIFY(interlock.evaluateSample(makeDaqSample(230.0, 100.0)));
+    QVERIFY(interlock.isActive());
+    QVERIFY(!interlock.setEnabled(false));
+    QVERIFY(!interlock.isActive());
+    QVERIFY(!interlock.setEnabled(true));
+    QVERIFY(!interlock.isActive());
+}
+
+void TstCore::usgEmergencyOffCancelsInFlightRfOn()
+{
+    auto shared = std::make_shared<FakeUsgDeviceState>();
+    shared->levelCentiDbm = -1000;
+    shared->rfOn = false;
+
+    usg::UsgController ctrl;
+    QVERIFY(ctrl.setBackend(std::unique_ptr<usg::IScpiBackend>(new FakeScpiBackend(shared))));
+    QVERIFY(ctrl.connectDevice(QStringLiteral("USB0::0x5345::0x3045::SN123456::INSTR")));
+    QVERIFY(waitForUsgIdle(ctrl));
+    QVERIFY(!ctrl.state().rfOutputOn);
+
+    struct PauseGuard
+    {
+        std::shared_ptr<FakeUsgDeviceState> state;
+        ~PauseGuard()
+        {
+            QMutexLocker lock(&state->mutex);
+            state->pauseOnLevelQuery = false;
+            state->levelQueryResumeCv.wakeAll();
+        }
+    } guard{shared};
+
+    {
+        QMutexLocker lock(&shared->mutex);
+        shared->commands.clear();
+        shared->pauseOnLevelQuery = true;
+    }
+
+    QSignalSpy rejectSpy(&ctrl, &usg::UsgController::operationRejected);
+    QSignalSpy confirmedSpy(&ctrl, &usg::UsgController::emergencyOffConfirmed);
+
+    QVERIFY(ctrl.setRfOutput(true));
+    QVERIFY(ctrl.hasPendingRfOn());
+
+    {
+        QMutexLocker lock(&shared->mutex);
+        while (!shared->pausedInLevelQuery)
+            QVERIFY(shared->levelQueryPausedCv.wait(&shared->mutex, 2000));
+    }
+
+    // Trigger interlock block + emergency off while worker is paused in pre-ON level readback.
+    ctrl.setRfOnBlocked(true);
+    ctrl.emergencyRfOff(QStringLiteral("DAQ > 200 W"));
+
+    {
+        QMutexLocker lock(&shared->mutex);
+        shared->pauseOnLevelQuery = false;
+        shared->levelQueryResumeCv.wakeAll();
+    }
+
+    QVERIFY(waitForUsgIdle(ctrl));
+    QVERIFY(!ctrl.hasPendingRfOn());
+    QVERIFY(!ctrl.state().rfOutputOn);
+    QCOMPARE(rejectSpy.count(), 1);
+    QCOMPARE(confirmedSpy.count(), 1);
+
+    {
+        QMutexLocker lock(&shared->mutex);
+        QVERIFY(!shared->rfOn);
+        for (const QByteArray &cmd : qAsConst(shared->commands))
+            QVERIFY2(!cmd.contains("STATe ON"), qPrintable(QString::fromLatin1(cmd)));
+    }
+
+    // While rfOnBlocked is true, new RF ON attempts are rejected immediately without touching backend.
+    QVERIFY(!ctrl.setRfOutput(true));
+    QCOMPARE(rejectSpy.count(), 2);
+
+    // Clearing block allows RF ON again.
+    ctrl.setRfOnBlocked(false);
+    QVERIFY(ctrl.setRfOutput(true));
+    QVERIFY(waitForUsgIdle(ctrl));
+    QVERIFY(ctrl.state().rfOutputOn);
+}
+
+void TstCore::usgVerifyRfOutputStatusAndUnknownOnFailure()
+{
+    auto shared = std::make_shared<FakeUsgDeviceState>();
+    shared->rfOn = false;
+
+    usg::UsgController ctrl;
+    QVERIFY(ctrl.setBackend(std::unique_ptr<usg::IScpiBackend>(new FakeScpiBackend(shared))));
+    QVERIFY(ctrl.connectDevice(QStringLiteral("USB0::0x5345::0x3045::SN123456::INSTR")));
+    QVERIFY(waitForUsgIdle(ctrl));
+    QVERIFY(!ctrl.state().rfOutputOn);
+    QVERIFY(!ctrl.state().rfStateUnknown);
+
+    // 1. Simulate front-panel RF ON while software cached OFF -> verifyRfOutputStatus detects ON.
+    {
+        QMutexLocker lock(&shared->mutex);
+        shared->commands.clear();
+        shared->rfOn = true;
+    }
+    QVERIFY(ctrl.verifyRfOutputStatus());
+    QVERIFY(waitForUsgIdle(ctrl));
+    QVERIFY(ctrl.isConnected());
+    QVERIFY(ctrl.state().hasRfOutput);
+    QVERIFY(ctrl.state().rfOutputOn);
+    QVERIFY(!ctrl.state().rfStateUnknown);
+    {
+        QMutexLocker lock(&shared->mutex);
+        QCOMPARE(shared->commands.size(), 1);
+        QCOMPARE(shared->commands.at(0).trimmed(), QByteArray(":SOURce:OUTPut:STATe?"));
+    }
+
+    // 2. Unparseable OUTP? response marks RF state unknown and emits rfOutputVerifyFailed.
+    QSignalSpy verifyFailSpy(&ctrl, &usg::UsgController::rfOutputVerifyFailed);
+    QSignalSpy opFailSpy(&ctrl, &usg::UsgController::operationFailed);
+    {
+        QMutexLocker lock(&shared->mutex);
+        shared->returnBogusRfState = true;
+    }
+    QVERIFY(ctrl.verifyRfOutputStatus());
+    QVERIFY(waitForUsgIdle(ctrl));
+    QVERIFY(ctrl.isConnected());
+    QVERIFY(!ctrl.state().hasRfOutput);
+    QVERIFY(ctrl.state().rfStateUnknown);
+    QCOMPARE(verifyFailSpy.count(), 1);
+    QCOMPARE(opFailSpy.count(), 0);
+
+    // 3. Transport failure during VerifyRfOutput even when cached rfOutputOn was false marks rfStateUnknown.
+    {
+        QMutexLocker lock(&shared->mutex);
+        shared->returnBogusRfState = false;
+        shared->rfOn = false;
+    }
+    QVERIFY(ctrl.verifyRfOutputStatus());
+    QVERIFY(waitForUsgIdle(ctrl));
+    QVERIFY(!ctrl.state().rfOutputOn);
+    QVERIFY(!ctrl.state().rfStateUnknown);
+
+    QSignalSpy lostSpy(&ctrl, &usg::UsgController::connectionLost);
+    {
+        QMutexLocker lock(&shared->mutex);
+        shared->failNextIo = true;
+    }
+    QVERIFY(ctrl.verifyRfOutputStatus());
+    QVERIFY(waitForUsgIdle(ctrl));
+    QVERIFY(!ctrl.isConnected());
+    QVERIFY(ctrl.state().rfStateUnknown);
+    QCOMPARE(lostSpy.count(), 1);
+}
+
+void TstCore::daqAndNtcInterlockThresholdChangeAlarmEvent()
+{
+    // DAQ: 190 W sampled at tOrig, followed by CommTimeout, then threshold lowered to 180 W.
+    daq::DaqOverLimitInterlock daqInterlock;
+    const qint64 daqTs = 1764576000123LL;
+    daq::Sample daqS1;
+    daqS1.timestampMs = daqTs;
+    daqS1.utcOffsetSec = 8 * 3600;
+    for (int ch = 0; ch < daq::kChannelCount; ++ch) {
+        auto &r = daqS1.channels[static_cast<size_t>(ch)];
+        r.channel = ch;
+        r.name = QStringLiteral("IN%1").arg(ch);
+        r.status = daq::ChannelStatus::Disabled;
+    }
+    daqS1.channels[0].status = daq::ChannelStatus::Valid;
+    daqS1.channels[0].name = QStringLiteral("功率");
+    daqS1.channels[0].unit = QStringLiteral("W");
+    daqS1.channels[0].value = 190.0;
+
+    QVERIFY(!daqInterlock.evaluateSample(daqS1));
+    daq::Sample daqTimeoutSample = daqS1;
+    daqTimeoutSample.timestampMs = daqTs + 5000;
+    daqTimeoutSample.channels[0].status = daq::ChannelStatus::CommTimeout;
+    QVERIFY(!daqInterlock.evaluateSample(daqTimeoutSample));
+
+    QVERIFY(daqInterlock.setThreshold(180.0));
+    daq::AlarmEvent daqEv;
+    daq::Sample daqSnap;
+    QVERIFY(daqInterlock.buildAlarmEvent(&daqEv, &daqSnap, true));
+    QVERIFY(daqEv.triggeredByThresholdChange);
+    QCOMPARE(daqEv.timestampMs, daqTs);
+    QCOMPARE(daqEv.utcOffsetSec, 8 * 3600);
+    QCOMPARE(daqEv.maxChannel, 0);
+    QCOMPARE(daqEv.maxValue, 190.0);
+    QCOMPARE(daqEv.threshold, 180.0);
+    QCOMPARE(daqSnap.timestampMs, daqTs);
+    QCOMPARE(daqSnap.channels[0].value, 190.0);
+
+    // NTC: 80.0 C sampled at ntcTs, followed by SensorFault, then threshold lowered to 75.0 C.
+    OverTempInterlock ntcInterlock;
+    const qint64 ntcTs = 1764576012345LL;
+    Sample ntcS1 = makeSample(ntcTs, valid(800), valid(250), fault(), valid(300));
+    ntcS1.utcOffsetSec = 8 * 3600;
+    QVERIFY(!ntcInterlock.evaluateSample(ntcS1));
+    QVERIFY(!ntcInterlock.evaluateSample(makeSample(ntcTs + 3000, fault(), fault(), fault(), fault())));
+
+    QVERIFY(ntcInterlock.setThresholdTenths(750));
+    AlarmEvent ntcEv;
+    Sample ntcSnap;
+    QVERIFY(ntcInterlock.buildAlarmEvent(&ntcEv, &ntcSnap, true));
+    QVERIFY(ntcEv.triggeredByThresholdChange);
+    QCOMPARE(ntcEv.timestampMs, ntcTs);
+    QCOMPARE(ntcEv.maxChannel, 0);
+    QCOMPARE(ntcEv.maxTenths, 800);
+    QCOMPARE(ntcEv.thresholdTenths, 750);
+    QCOMPARE(int(ntcSnap.channels[0].tenths()), 800);
 }
 
 QTEST_GUILESS_MAIN(TstCore)

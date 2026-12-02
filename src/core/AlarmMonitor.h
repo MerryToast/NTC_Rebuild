@@ -17,6 +17,7 @@ struct AlarmEvent
     int maxTenths = 0;
     int maxChannel = -1;             // 0-based
     QVector<int> exceededChannels;   // 0-based, value strictly above threshold
+    bool triggeredByThresholdChange = false;
 };
 
 // Over-temperature detector:
@@ -36,6 +37,7 @@ public:
     bool isEnabled() const { return m_enabled; }
 
     void reset() { m_latched = false; }
+    void latch();
     bool isLatched() const { return m_latched; }
 
     // Returns true when a new alarm must be raised; event is filled then.
@@ -67,12 +69,16 @@ public:
     bool isActive() const;
     QVector<int> latchedChannels() const;
     bool maxLatchedInfo(int *tenths, int *channel) const;
+    bool buildAlarmEvent(AlarmEvent *event, Sample *snapshotSample = nullptr,
+                         bool triggeredByThresholdChange = false) const;
 
 private:
     int m_thresholdTenths = AlarmMonitor::kDefaultThresholdTenths;
     std::array<bool, kChannelCount> m_latchedChannels{};
     std::array<bool, kChannelCount> m_hasLastValid{};
     std::array<int, kChannelCount> m_lastValidTenths{};
+    std::array<qint64, kChannelCount> m_lastValidTimestampMs{};
+    std::array<int, kChannelCount> m_lastValidUtcOffsetSec{};
 };
 
 } // namespace ntc

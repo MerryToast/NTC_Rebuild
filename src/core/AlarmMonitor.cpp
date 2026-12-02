@@ -20,6 +20,12 @@ void AlarmMonitor::setEnabled(bool enabled)
     }
 }
 
+void AlarmMonitor::latch()
+{
+    if (m_enabled)
+        m_latched = true;
+}
+
 bool AlarmMonitor::maxValid(const Sample &sample, int *maxTenths, int *maxChannel)
 {
     bool found = false;
@@ -104,6 +110,8 @@ bool OverTempInterlock::evaluateSample(const Sample &sample)
             continue; // keep existing latch for faulted channels; never latch unused fault channels
         m_hasLastValid[idx] = true;
         m_lastValidTenths[idx] = reading.tenths();
+        m_lastValidTimestampMs[idx] = sample.timestampMs;
+        m_lastValidUtcOffsetSec[idx] = sample.utcOffsetSec;
         m_latchedChannels[idx] = (reading.tenths() > m_thresholdTenths);
     }
     return isActive();
@@ -150,6 +158,55 @@ bool OverTempInterlock::maxLatchedInfo(int *tenths, int *channel) const
             *channel = bestCh;
     }
     return found;
+}
+
+bool OverTempInterlock::buildAlarmEvent(AlarmEvent *event, Sample *snapshotSample,
+                                        bool triggeredByThresholdChange) const
+{
+    if (!isActive())
+        return false;
+
+    bool found = false;
+    int best = 0;
+    int bestCh = -1;
+    QVector<int> exceeded;
+    for (int ch = 0; ch < kChannelCount; ++ch) {
+        if (!m_latchedChannels[ch] || !m_hasLastValid[ch])
+            continue;
+        exceeded.append(ch);
+        if (!found || m_lastValidTenths[ch] > best) {
+            best = m_lastValidTenths[ch];
+            bestCh = ch;
+            found = true;
+        }
+    }
+    if (!found || bestCh < 0)
+        return false;
+
+    if (event) {
+        event->timestampMs = m_lastValidTimestampMs[bestCh];
+        event->utcOffsetSec = m_lastValidUtcOffsetSec[bestCh];
+        event->thresholdTenths = m_thresholdTenths;
+        event->maxTenths = best;
+        event->maxChannel = bestCh;
+        event->exceededChannels = exceeded;
+        event->triggeredByThresholdChange = triggeredByThresholdChange;
+    }
+    if (snapshotSample) {
+        snapshotSample->timestampMs = m_lastValidTimestampMs[bestCh];
+        snapshotSample->utcOffsetSec = m_lastValidUtcOffsetSec[bestCh];
+        for (int ch = 0; ch < kChannelCount; ++ch) {
+            ChannelReading &r = snapshotSample->channels[static_cast<size_t>(ch)];
+            if (m_hasLastValid[ch]) {
+                r.status = ChannelReading::Status::Valid;
+                r.raw = static_cast<quint16>(static_cast<qint16>(m_lastValidTenths[ch]));
+            } else {
+                r.status = ChannelReading::Status::SensorFault;
+                r.raw = 0;
+            }
+        }
+    }
+    return true;
 }
 
 } // namespace ntc

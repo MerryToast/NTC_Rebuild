@@ -35,6 +35,7 @@ struct UsgJob
         Connect,
         Disconnect,
         SyncStatus,
+        VerifyRfOutput,
         SetFrequency,
         SetLevel,
         SetRfOutput
@@ -46,7 +47,9 @@ struct UsgJob
     qint64 frequencyMilliHz = 0;
     qint32 levelCentiDbm = 0;
     qint32 maxLevelCentiDbm = kDefaultMaxLimitCentiDbm;
+    quint64 rfOnEpoch = 0;
     bool rfOutputOn = false;
+    bool isEmergencyOff = false;
     bool turnOffRfOnDisconnect = false;
     QString reason;
 };
@@ -57,6 +60,7 @@ struct UsgJobResult
     bool ok = false;
     bool rejected = false;
     bool transportFailed = false;
+    bool isEmergencyOff = false;
     QString error;
     QString deviceError;
 
@@ -81,11 +85,15 @@ class ScpiWorker : public QObject
 
 public:
     explicit ScpiWorker(std::unique_ptr<IScpiBackend> backend = nullptr,
-                        std::shared_ptr<std::atomic<qint32>> sharedMaxLevelCentiDbm = nullptr);
+                        std::shared_ptr<std::atomic<qint32>> sharedMaxLevelCentiDbm = nullptr,
+                        std::shared_ptr<std::atomic<quint64>> sharedRfOnCancelEpoch = nullptr,
+                        std::shared_ptr<std::atomic<bool>> sharedRfOnBlocked = nullptr);
     ~ScpiWorker() override;
 
     void setBackend(std::unique_ptr<IScpiBackend> backend);
     void setSharedMaxLevelLimit(std::shared_ptr<std::atomic<qint32>> sharedMaxLevelCentiDbm);
+    void setSharedRfOnGuards(std::shared_ptr<std::atomic<quint64>> sharedRfOnCancelEpoch,
+                             std::shared_ptr<std::atomic<bool>> sharedRfOnBlocked);
 
 public slots:
     void execute(const ntc::usg::detail::UsgJob &job);
@@ -106,6 +114,8 @@ private:
 
     std::unique_ptr<IScpiBackend> m_backend;
     std::shared_ptr<std::atomic<qint32>> m_sharedMaxLevelCentiDbm;
+    std::shared_ptr<std::atomic<quint64>> m_sharedRfOnCancelEpoch;
+    std::shared_ptr<std::atomic<bool>> m_sharedRfOnBlocked;
 };
 
 } // namespace detail
@@ -146,10 +156,16 @@ public:
     void setMaxLevelCentiDbm(qint32 centiDbm);
     qint32 maxLevelCentiDbm() const { return m_maxLevelCentiDbm; }
 
+    void setRfOnBlocked(bool blocked);
+    bool isRfOnBlocked() const;
+    bool hasPendingRfOn() const;
+    bool lastFailureWasEmergencyOff() const { return m_lastFailureWasEmergencyOff; }
+
     void refreshResources();
     bool connectDevice(const QString &resource, int timeoutMs = 2000);
     void disconnectDevice(bool turnOffRfFirst = false);
     bool syncStatus();
+    bool verifyRfOutputStatus();
 
     bool setFrequencyMilliHz(qint64 milliHz);
     bool setLevelCentiDbm(qint32 centiDbm);
@@ -179,6 +195,9 @@ signals:
     void operationFailed(const QString &error);
     void connectionLost(const QString &error);
     void emergencyOffTriggered(const QString &reason);
+    void emergencyOffConfirmed();
+    void emergencyOffFailed(const QString &error, const ntc::usg::UsgController::State &state);
+    void rfOutputVerifyFailed(const QString &error);
 
 private slots:
     void onWorkerFinished(const ntc::usg::detail::UsgJobResult &result);
@@ -194,9 +213,12 @@ private:
     State m_state;
     qint32 m_maxLevelCentiDbm = kDefaultMaxLimitCentiDbm;
     std::shared_ptr<std::atomic<qint32>> m_sharedMaxLevelCentiDbm;
+    std::shared_ptr<std::atomic<quint64>> m_sharedRfOnCancelEpoch;
+    std::shared_ptr<std::atomic<bool>> m_sharedRfOnBlocked;
     QList<detail::UsgJob> m_queue;
     bool m_busy = false;
     detail::UsgJob m_activeJob;
+    bool m_lastFailureWasEmergencyOff = false;
     bool m_shuttingDown = false;
 };
 
