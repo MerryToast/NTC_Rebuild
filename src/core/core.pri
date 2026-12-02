@@ -17,6 +17,7 @@ HEADERS += \
     $$PWD/DaqController.h \
     $$PWD/DaqHistory.h \
     $$PWD/DaqCsvExporter.h \
+    $$PWD/DaqAlarmMonitor.h \
     $$PWD/UsgProtocol.h \
     $$PWD/ScpiBackend.h \
     $$PWD/UsgController.h
@@ -32,6 +33,7 @@ SOURCES += \
     $$PWD/DaqController.cpp \
     $$PWD/DaqHistory.cpp \
     $$PWD/DaqCsvExporter.cpp \
+    $$PWD/DaqAlarmMonitor.cpp \
     $$PWD/UsgProtocol.cpp \
     $$PWD/ScpiBackend.cpp \
     $$PWD/UsgController.cpp

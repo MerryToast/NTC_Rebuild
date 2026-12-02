@@ -219,6 +219,10 @@ MainWindow::MainWindow(QWidget *parent)
 
     m_usg = new usg::UsgController(this);
 
+    m_usgInterlockWatchTimer = new QTimer(this);
+    m_usgInterlockWatchTimer->setInterval(m_interlockVerifyIntervalMs);
+    connect(m_usgInterlockWatchTimer, &QTimer::timeout, this, &MainWindow::onUsgInterlockWatchTimeout);
+
     m_daqReplotTimer = new QTimer(this);
     m_daqReplotTimer->setSingleShot(true);
     connect(m_daqReplotTimer, &QTimer::timeout, this, &MainWindow::flushDaqReplot);
@@ -313,6 +317,9 @@ MainWindow::MainWindow(QWidget *parent)
     connect(m_usg, &usg::UsgController::operationFailed, this, &MainWindow::onUsgOperationFailed);
     connect(m_usg, &usg::UsgController::connectionLost, this, &MainWindow::onUsgConnectionLost);
     connect(m_usg, &usg::UsgController::emergencyOffTriggered, this, &MainWindow::onUsgEmergencyOffTriggered);
+    connect(m_usg, &usg::UsgController::emergencyOffConfirmed, this, &MainWindow::onUsgEmergencyOffConfirmed);
+    connect(m_usg, &usg::UsgController::emergencyOffFailed, this, &MainWindow::onUsgEmergencyOffFailed);
+    connect(m_usg, &usg::UsgController::rfOutputVerifyFailed, this, &MainWindow::onUsgRfOutputVerifyFailed);
 
     loadSettings();
     m_daqController->setChannelConfigs(m_daqChannelConfigs);
@@ -320,9 +327,11 @@ MainWindow::MainWindow(QWidget *parent)
     rebuildDaqPlotLayout();
     refreshPorts();
     onThresholdChanged();
+    onDaqThresholdChanged();
     for (int ch = 0; ch < kChannelCount; ++ch)
         setChannelDisplay(ch, QStringLiteral("--"), ChannelState::Idle);
     updateMaxLabel(nullptr);
+    updateDaqMaxLabel(nullptr);
     updateHistoryLabel();
     updateDaqHistoryLabel();
     updateStats();
@@ -421,6 +430,7 @@ QWidget *MainWindow::buildControlPanel()
     auto *alarmBox = new QGroupBox(QStringLiteral("温度阈值告警"));
     auto *alarmForm = new QFormLayout(alarmBox);
     m_thresholdSpin = new QDoubleSpinBox;
+    m_thresholdSpin->setObjectName(QStringLiteral("ntcThresholdSpin"));
     m_thresholdSpin->setRange(-200.0, 1000.0);
     m_thresholdSpin->setDecimals(1);
     m_thresholdSpin->setSingleStep(1.0);
@@ -525,10 +535,10 @@ QWidget *MainWindow::buildUsgToolbar()
 
     row1->addWidget(makeVerticalDivider());
 
-    m_usgAutoOffCheck = new QCheckBox(QStringLiteral("超温自动关断 RF"));
+    m_usgAutoOffCheck = new QCheckBox(QStringLiteral("超限自动关断 RF"));
     m_usgAutoOffCheck->setChecked(true);
     m_usgAutoOffCheck->setToolTip(
-        QStringLiteral("NTC 有效通道最大值超过温度告警阈值时，立即自动关闭信号源 RF Out。"));
+        QStringLiteral("NTC 温度通道或已启用告警的 DAQ 通道任一超过阈值时，立即自动关闭信号源 RF Out 并禁止重新开启。"));
     row1->addWidget(m_usgAutoOffCheck);
 
     m_usgRfButton = new QPushButton(QStringLiteral("RF Out: --"));
@@ -794,6 +804,13 @@ void MainWindow::loadSettings()
         m_daqWindowCombo->setCurrentIndex(
             qBound(0, s.value(QStringLiteral("daq/view/windowIndex"), 1).toInt(), m_daqWindowCombo->count() - 1));
     }
+    {
+        const QSignalBlocker bDaqThresh(m_daqThresholdSpin);
+        const QSignalBlocker bDaqAlarmEn(m_daqAlarmEnabledCheck);
+        m_daqThresholdSpin->setValue(
+            s.value(QStringLiteral("daq/alarm/threshold"), daq::DaqAlarmMonitor::kDefaultThreshold).toDouble());
+        m_daqAlarmEnabledCheck->setChecked(s.value(QStringLiteral("daq/alarm/enabled"), true).toBool());
+    }
     m_expPrefixEdit->setText(s.value(QStringLiteral("exp/prefix")).toString());
 
     for (int ch = 0; ch < daq::kChannelCount; ++ch) {
@@ -860,6 +877,8 @@ void MainWindow::saveSettings() const
     s.setValue(QStringLiteral("daq/acq/timeoutMs"), m_daqTimeoutSpin->value());
     s.setValue(QStringLiteral("daq/acq/useDeviceRanges"), m_daqRangeModeCombo->currentData().toBool());
     s.setValue(QStringLiteral("daq/view/windowIndex"), m_daqWindowCombo->currentIndex());
+    s.setValue(QStringLiteral("daq/alarm/threshold"), m_daqThresholdSpin->value());
+    s.setValue(QStringLiteral("daq/alarm/enabled"), m_daqAlarmEnabledCheck->isChecked());
     s.setValue(QStringLiteral("exp/prefix"), m_expPrefixEdit->text().trimmed());
 
     for (int ch = 0; ch < daq::kChannelCount; ++ch) {
@@ -1126,8 +1145,10 @@ void MainWindow::onSample(const Sample &sample)
 
     updateMaxLabel(&sample);
 
-    const bool wasInterlockActive = m_interlock.isActive();
-    if (m_interlock.evaluateSample(sample))
+    const bool wasInterlockActive = isAnyInterlockActive();
+    m_interlock.evaluateSample(sample);
+    syncInterlockStateToUsg();
+    if (isAnyInterlockActive())
         enforceOverTempInterlock(!wasInterlockActive);
 
     AlarmEvent event;
@@ -1342,23 +1363,110 @@ void MainWindow::updateAlarmStateLabel()
 
 QString MainWindow::buildInterlockReason() const
 {
+    QStringList parts;
     int maxTenths = 0;
     int maxCh = -1;
     if (m_interlock.maxLatchedInfo(&maxTenths, &maxCh)) {
-        return QStringLiteral("CH%1 温度 %2 ℃ 超过阈值 %3 ℃，已触发超温自动关断 RF Out")
-            .arg(maxCh + 1)
-            .arg(formatTenths(maxTenths))
-            .arg(formatTenths(m_interlock.thresholdTenths()));
+        parts << QStringLiteral("NTC CH%1 %2 ℃ > %3 ℃")
+                     .arg(maxCh + 1)
+                     .arg(formatTenths(maxTenths))
+                     .arg(formatTenths(m_interlock.thresholdTenths()));
     }
-    return QStringLiteral("当前处于超温联锁状态，已触发自动关断 RF Out");
+    double daqMax = 0.0;
+    int daqCh = -1;
+    QString daqName;
+    QString daqUnit;
+    if (m_daqInterlock.maxLatchedInfo(&daqMax, &daqCh, &daqName, &daqUnit)) {
+        QString chLabel = QStringLiteral("IN%1").arg(daqCh);
+        if (!daqName.isEmpty() && daqName != chLabel)
+            chLabel += QStringLiteral(" (%1)").arg(daqName);
+        const QString valText = daqUnit.isEmpty()
+            ? QString::number(daqMax, 'g', 6)
+            : QStringLiteral("%1 %2").arg(QString::number(daqMax, 'g', 6), daqUnit);
+        parts << QStringLiteral("DAQ %1 %2 > %3")
+                     .arg(chLabel, valText, QString::number(m_daqInterlock.threshold(), 'g', 6));
+    }
+    if (!parts.isEmpty())
+        return parts.join(QStringLiteral("；")) + QStringLiteral("，已触发超限自动关断 RF Out");
+    return QStringLiteral("当前处于超限联锁状态，已触发自动关断 RF Out");
+}
+
+bool MainWindow::isAnyInterlockActive() const
+{
+    return m_interlock.isActive() || m_daqInterlock.isActive();
 }
 
 void MainWindow::enforceOverTempInterlock(bool newlyActive)
 {
-    if (m_usgAutoOffCheck->isChecked() && m_usg->isConnected()
-        && (newlyActive || !m_usg->state().hasRfOutput || m_usg->state().rfOutputOn)) {
-        m_usg->emergencyRfOff(buildInterlockReason());
+    syncInterlockStateToUsg();
+    if (!m_usgAutoOffCheck->isChecked() || !m_usg->isConnected())
+        return;
+
+    const usg::UsgController::State st = m_usg->state();
+    const bool pendingOn = m_usg->hasPendingRfOn();
+    if (newlyActive || pendingOn || !st.hasRfOutput || st.rfOutputOn || st.rfStateUnknown)
+        requestInterlockRfOff(newlyActive || pendingOn);
+}
+
+void MainWindow::syncInterlockStateToUsg()
+{
+    const bool blocked = m_usgAutoOffCheck && m_usgAutoOffCheck->isChecked() && isAnyInterlockActive();
+    if (m_usg)
+        m_usg->setRfOnBlocked(blocked);
+
+    const bool shouldWatch = blocked && m_usg && m_usg->isConnected() && !m_closePromptOpen;
+    if (m_usgInterlockWatchTimer) {
+        if (shouldWatch) {
+            if (m_usgInterlockWatchTimer->interval() != m_interlockVerifyIntervalMs)
+                m_usgInterlockWatchTimer->setInterval(m_interlockVerifyIntervalMs);
+            if (!m_usgInterlockWatchTimer->isActive())
+                m_usgInterlockWatchTimer->start();
+        } else if (m_usgInterlockWatchTimer->isActive()) {
+            m_usgInterlockWatchTimer->stop();
+        }
     }
+
+    if (!blocked || !m_usg || !m_usg->isConnected())
+        resetInterlockOffFaultState(!blocked);
+}
+
+void MainWindow::requestInterlockRfOff(bool immediate)
+{
+    if (!m_usgAutoOffCheck || !m_usgAutoOffCheck->isChecked() || !m_usg || !m_usg->isConnected())
+        return;
+    if (!immediate && m_interlockOffRetryTimer.isValid()
+        && m_interlockOffRetryTimer.elapsed() < m_interlockOffRetryIntervalMs) {
+        return;
+    }
+    m_interlockOffRetryTimer.restart();
+    m_usg->emergencyRfOff(buildInterlockReason());
+}
+
+void MainWindow::resetInterlockOffFaultState(bool closeDialog)
+{
+    m_interlockOffFailureActive = false;
+    m_interlockOffFailureCount = 0;
+    m_interlockOffRetryTimer.invalidate();
+    if (closeDialog && m_usgInterlockFaultBox)
+        m_usgInterlockFaultBox->close();
+}
+
+void MainWindow::onUsgInterlockWatchTimeout()
+{
+    if (m_closePromptOpen || !isAnyInterlockActive() || !m_usgAutoOffCheck->isChecked()
+        || !m_usg || !m_usg->isConnected()) {
+        if (m_usgInterlockWatchTimer)
+            m_usgInterlockWatchTimer->stop();
+        return;
+    }
+    if (m_usg->isBusy())
+        return;
+
+    const usg::UsgController::State st = m_usg->state();
+    if (!st.hasRfOutput || st.rfOutputOn || st.rfStateUnknown)
+        requestInterlockRfOff(false);
+    else
+        m_usg->verifyRfOutputStatus();
 }
 
 void MainWindow::onThresholdChanged()
@@ -1366,11 +1474,29 @@ void MainWindow::onThresholdChanged()
     const int newThresholdTenths = qRound(m_thresholdSpin->value() * 10.0);
     m_alarm.setThresholdTenths(newThresholdTenths);
     m_alarm.setEnabled(m_alarmEnabledCheck->isChecked());
-    const bool wasInterlockActive = m_interlock.isActive();
-    if (m_interlock.setThresholdTenths(newThresholdTenths))
-        enforceOverTempInterlock(!wasInterlockActive);
+
+    const bool wasNtcInterlockActive = m_interlock.isActive();
+    const bool wasAnyInterlockActive = isAnyInterlockActive();
+    m_interlock.setThresholdTenths(newThresholdTenths);
+    const bool ntcNewlyActive = !wasNtcInterlockActive && m_interlock.isActive();
+    const bool anyNewlyActive = !wasAnyInterlockActive && isAnyInterlockActive();
+
+    syncInterlockStateToUsg();
+    if (isAnyInterlockActive())
+        enforceOverTempInterlock(anyNewlyActive);
+
+    if (ntcNewlyActive && m_alarm.isEnabled()) {
+        AlarmEvent ev;
+        Sample snap;
+        if (m_interlock.buildAlarmEvent(&ev, &snap, true)) {
+            m_alarm.latch();
+            raiseAlarm(ev, snap);
+        }
+    }
+
     updateAlarmStateLabel();
     updateThresholdLines();
+    updateStatusBarLabels();
 }
 
 void MainWindow::updateThresholdLines()
@@ -1395,14 +1521,21 @@ void MainWindow::raiseAlarm(const AlarmEvent &event, const Sample &sample)
                         .arg(ch + 1)
                         .arg(formatTenths(sample.channels[static_cast<size_t>(ch)].tenths()));
     }
+    const QString triggerLine = event.triggeredByThresholdChange
+        ? QStringLiteral("触发方式：阈值变更触发（基于已有最新有效读数）\n")
+        : QString();
+    const QString timeLabel = event.triggeredByThresholdChange
+        ? QStringLiteral("原读数采样时间：%1\n")
+        : QStringLiteral("时间：%1\n");
     const QString text =
         QStringLiteral("检测到温度超过阈值！\n\n"
-                       "时间：%1\n"
-                       "超限通道：%2\n"
-                       "最大温度：CH%3  %4 ℃\n"
-                       "告警阈值：%5 ℃（严格大于时触发）\n\n"
+                       "%1%2"
+                       "超限通道：%3\n"
+                       "最大温度：CH%4  %5 ℃\n"
+                       "告警阈值：%6 ℃（严格大于时触发）\n\n"
                        "温度回落到阈值及以下后，再次超限会重新提醒。")
-            .arg(formatLocalTime(event.timestampMs))
+            .arg(triggerLine)
+            .arg(timeLabel.arg(formatLocalTime(event.timestampMs)))
             .arg(exceeded.join(QStringLiteral("，")))
             .arg(event.maxChannel + 1)
             .arg(formatTenths(event.maxTenths))
@@ -1447,7 +1580,8 @@ void MainWindow::raiseAlarm(const AlarmEvent &event, const Sample &sample)
     m_alarmBox->raise();
     m_alarmBox->activateWindow();
     QApplication::beep();
-    appendLog(QStringLiteral("温度超限：%1，阈值 %2 ℃")
+    appendLog(QStringLiteral("温度超限%1：%2，阈值 %3 ℃")
+                  .arg(event.triggeredByThresholdChange ? QStringLiteral("（阈值变更触发）") : QString())
                   .arg(exceeded.join(QStringLiteral("，")))
                   .arg(formatTenths(event.thresholdTenths)),
               QColor(200, 0, 0));
@@ -1761,11 +1895,19 @@ void MainWindow::closeEvent(QCloseEvent *event)
     }
 
     m_closePromptOpen = true;
+    if (m_usgInterlockWatchTimer)
+        m_usgInterlockWatchTimer->stop();
     struct ClosePromptGuard
     {
+        MainWindow *self;
         bool &flag;
-        ~ClosePromptGuard() { flag = false; }
-    } closeGuard{m_closePromptOpen};
+        ~ClosePromptGuard()
+        {
+            flag = false;
+            if (self)
+                self->syncInterlockStateToUsg();
+        }
+    } closeGuard{this, m_closePromptOpen};
 
     if (m_usg)
         m_usg->settlePendingDeviceJobs();
@@ -1945,9 +2087,11 @@ void MainWindow::onUsgMaxLevelChanged(double value)
 
 void MainWindow::onUsgAutoOffToggled(bool checked)
 {
-    if (checked && m_interlock.isActive() && m_usg->isConnected()
-        && (!m_usg->state().hasRfOutput || m_usg->state().rfOutputOn)) {
-        m_usg->emergencyRfOff(buildInterlockReason());
+    syncInterlockStateToUsg();
+    if (checked && isAnyInterlockActive() && m_usg->isConnected()) {
+        const usg::UsgController::State st = m_usg->state();
+        if (!st.hasRfOutput || st.rfOutputOn || st.rfStateUnknown || m_usg->hasPendingRfOn())
+            requestInterlockRfOff(true);
     }
 }
 
@@ -2006,10 +2150,11 @@ void MainWindow::toggleUsgRfOutput()
 {
     const usg::UsgController::State st = m_usg->state();
     const bool targetOn = st.hasRfOutput ? !st.rfOutputOn : false;
-    if (targetOn && m_usgAutoOffCheck->isChecked() && m_interlock.isActive()) {
+    if (targetOn && m_usgAutoOffCheck->isChecked() && isAnyInterlockActive()) {
         showNonModalMessage(
             QMessageBox::Warning, QStringLiteral("安全联锁禁止开启"),
-            QStringLiteral("存在未解除的超温通道且已启用“超温自动关断 RF”，禁止开启射频输出。"));
+            QStringLiteral("存在未解除的超限通道且已启用“超限自动关断 RF”，禁止开启射频输出。\n\n原因：%1")
+                .arg(buildInterlockReason()));
         return;
     }
     m_usg->setRfOutput(targetOn);
@@ -2052,15 +2197,19 @@ void MainWindow::onUsgStateChanged(const usg::UsgController::State &state)
     const bool justConnected = !m_usgWasConnectedForInterlock && state.connected;
     const bool rfJustDetectedOn =
         state.connected && !m_usgWasRfOnForInterlock && state.hasRfOutput && state.rfOutputOn;
+    const bool rfUnknownNow = state.connected && (!state.hasRfOutput || state.rfStateUnknown);
+    const bool rfJustBecameUnknown = rfUnknownNow && !m_usgWasRfUnknownForInterlock;
     m_usgWasConnectedForInterlock = state.connected;
     m_usgWasRfOnForInterlock = state.connected && state.hasRfOutput && state.rfOutputOn;
+    m_usgWasRfUnknownForInterlock = rfUnknownNow;
 
     updateUsgUiState();
+    syncInterlockStateToUsg();
 
-    if (m_interlock.isActive() && m_usgAutoOffCheck->isChecked() && state.connected
-        && (justConnected || rfJustDetectedOn)
-        && (!state.hasRfOutput || state.rfOutputOn)) {
-        m_usg->emergencyRfOff(buildInterlockReason());
+    if (isAnyInterlockActive() && m_usgAutoOffCheck->isChecked() && state.connected
+        && (justConnected || rfJustDetectedOn || rfJustBecameUnknown)
+        && (!state.hasRfOutput || state.rfOutputOn || state.rfStateUnknown)) {
+        requestInterlockRfOff(true);
     }
 }
 
@@ -2102,6 +2251,8 @@ void MainWindow::onUsgOperationRejected(const QString &reason)
 
 void MainWindow::onUsgOperationFailed(const QString &error)
 {
+    if (m_usg && m_usg->lastFailureWasEmergencyOff())
+        return;
     appendLog(QStringLiteral("USG 操作失败：%1").arg(error), QColor(200, 0, 0));
     updateUsgUiState();
     if (!m_closePromptOpen)
@@ -2112,6 +2263,7 @@ void MainWindow::onUsgConnectionLost(const QString &error)
 {
     appendLog(QStringLiteral("USG 连接中断：%1").arg(error), QColor(200, 0, 0));
     updateUsgUiState();
+    syncInterlockStateToUsg();
     if (!m_closePromptOpen) {
         showNonModalMessage(
             QMessageBox::Warning, QStringLiteral("USG3045M 连接中断"),
@@ -2123,6 +2275,103 @@ void MainWindow::onUsgEmergencyOffTriggered(const QString &reason)
 {
     appendLog(reason, QColor(183, 28, 28));
     statusBar()->showMessage(reason, 10000);
+}
+
+void MainWindow::onUsgEmergencyOffConfirmed()
+{
+    if (m_interlockOffFailureActive) {
+        appendLog(QStringLiteral("紧急关断 RF 重试成功，仪器已确认 OFF"), QColor(27, 94, 32));
+        statusBar()->showMessage(QStringLiteral("紧急关断 RF 已确认关闭"), 6000);
+    }
+    resetInterlockOffFaultState(true);
+}
+
+void MainWindow::onUsgEmergencyOffFailed(const QString &error, const usg::UsgController::State &state)
+{
+    m_interlockOffFailureActive = true;
+    ++m_interlockOffFailureCount;
+    m_interlockOffRetryTimer.restart();
+    appendLog(QStringLiteral("紧急关断 RF 失败（第 %1 次）：%2").arg(m_interlockOffFailureCount).arg(error),
+              QColor(200, 0, 0));
+    updateUsgUiState();
+    if (!m_closePromptOpen)
+        showOrUpdateInterlockFaultDialog(error, state);
+}
+
+void MainWindow::onUsgRfOutputVerifyFailed(const QString &error)
+{
+    appendLog(QStringLiteral("联锁期间 RF 状态核验回读失败（RF 状态未知）：%1").arg(error),
+              QColor(200, 0, 0));
+    updateUsgUiState();
+}
+
+void MainWindow::showOrUpdateInterlockFaultDialog(const QString &error, const usg::UsgController::State &state)
+{
+    const QString readbackStatus = (state.connected && state.hasRfOutput && state.rfOutputOn)
+        ? QStringLiteral("RF Out 仍为 ON（仪器仍在输出！）")
+        : QStringLiteral("RF 状态未知（未能确认关闭）");
+    const QString retryInfo = m_interlockOffRetryIntervalMs > 0
+        ? QStringLiteral("软件将每 %1 秒自动重试关断；请立即检查信号源面板并手动关闭 RF Out！")
+              .arg(QString::number(m_interlockOffRetryIntervalMs / 1000.0, 'f', 1))
+        : QStringLiteral("请立即检查信号源面板并手动关闭 RF Out！");
+
+    const QString text =
+        QStringLiteral("超限安全联锁尝试关闭 USG3045M 的 RF Out 失败！\n\n"
+                       "触发原因：%1\n"
+                       "最近回读状态：%2\n"
+                       "失败详情：%3\n"
+                       "累计重试失败次数：%4 次\n"
+                       "最近一次尝试：%5\n\n"
+                       "%6")
+            .arg(buildInterlockReason())
+            .arg(readbackStatus)
+            .arg(error.isEmpty() ? QStringLiteral("未确认关闭") : error)
+            .arg(m_interlockOffFailureCount)
+            .arg(formatLocalTime(QDateTime::currentMSecsSinceEpoch()))
+            .arg(retryInfo);
+
+    if (!m_usgInterlockFaultBox) {
+        m_usgInterlockFaultBox = new QDialog(this);
+        m_usgInterlockFaultBox->setAttribute(Qt::WA_DeleteOnClose);
+        m_usgInterlockFaultBox->setWindowTitle(QStringLiteral("紧急关断 RF 失败"));
+        m_usgInterlockFaultBox->setWindowModality(Qt::NonModal);
+        m_usgInterlockFaultBox->setModal(false);
+
+        auto *layout = new QVBoxLayout(m_usgInterlockFaultBox);
+        auto *body = new QHBoxLayout;
+        auto *iconLabel = new QLabel;
+        const int iconSize =
+            style()->pixelMetric(QStyle::PM_MessageBoxIconSize, nullptr, m_usgInterlockFaultBox);
+        iconLabel->setPixmap(style()->standardIcon(QStyle::SP_MessageBoxCritical, nullptr, m_usgInterlockFaultBox)
+                                 .pixmap(iconSize, iconSize));
+        iconLabel->setAlignment(Qt::AlignTop | Qt::AlignHCenter);
+
+        m_usgInterlockFaultLabel = new QLabel(text);
+        m_usgInterlockFaultLabel->setWordWrap(true);
+        m_usgInterlockFaultLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        m_usgInterlockFaultLabel->setMinimumWidth(360);
+
+        body->addWidget(iconLabel);
+        body->addSpacing(12);
+        body->addWidget(m_usgInterlockFaultLabel, 1);
+        layout->addLayout(body);
+
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok);
+        connect(buttons, &QDialogButtonBox::accepted, m_usgInterlockFaultBox, &QDialog::accept);
+        layout->addWidget(buttons);
+        m_usgInterlockFaultBox->show();
+    } else if (m_usgInterlockFaultLabel) {
+        m_usgInterlockFaultLabel->setText(text);
+        if (m_usgInterlockFaultBox->isMinimized())
+            m_usgInterlockFaultBox->setWindowState(m_usgInterlockFaultBox->windowState() & ~Qt::WindowMinimized);
+        if (!m_usgInterlockFaultBox->isVisible())
+            m_usgInterlockFaultBox->show();
+    }
+    m_usgInterlockFaultBox->raise();
+    if (m_interlockOffFailureCount == 1) {
+        m_usgInterlockFaultBox->activateWindow();
+        QApplication::beep();
+    }
 }
 
 void MainWindow::updateUsgUiState()
@@ -2179,10 +2428,14 @@ void MainWindow::updateUsgUiState()
     QString idText = st.idn.model.isEmpty() ? QStringLiteral("USG3045M") : st.idn.model;
     if (!st.idn.serial.isEmpty())
         idText += QStringLiteral(" (%1)").arg(st.idn.serial);
+    const bool rfUnknown = !st.hasRfOutput || st.rfStateUnknown;
+    if (rfUnknown)
+        idText += QStringLiteral(" · RF 状态未知");
     if (busy)
         idText += QStringLiteral(" · 忙碌");
     m_usgStatusLabel->setText(QStringLiteral("● ") + idText);
-    m_usgStatusLabel->setStyleSheet(QStringLiteral("color:#1b5e20; font-weight:bold;"));
+    m_usgStatusLabel->setStyleSheet(rfUnknown ? QStringLiteral("color:#e65100; font-weight:bold;")
+                                              : QStringLiteral("color:#1b5e20; font-weight:bold;"));
 
     m_usgFreqActualLabel->setText(
         st.hasFrequency ? QStringLiteral("回读: %1").arg(usg::formatFrequencySummary(st.frequencyMilliHz))
@@ -2347,6 +2600,32 @@ QWidget *MainWindow::buildDaqControlPanel()
     acqForm->addRow(acqButtons);
     layout->addWidget(acqBox);
 
+    // ---- DAQ alarm & interlock
+    auto *daqAlarmBox = new QGroupBox(QStringLiteral("DAQ 阈值告警与联锁"));
+    auto *daqAlarmForm = new QFormLayout(daqAlarmBox);
+    m_daqThresholdSpin = new QDoubleSpinBox;
+    m_daqThresholdSpin->setObjectName(QStringLiteral("daqThresholdSpin"));
+    m_daqThresholdSpin->setRange(-100000.0, 100000.0);
+    m_daqThresholdSpin->setDecimals(1);
+    m_daqThresholdSpin->setSingleStep(1.0);
+    m_daqThresholdSpin->setValue(daq::DaqAlarmMonitor::kDefaultThreshold);
+    m_daqThresholdSpin->setKeyboardTracking(false);
+    m_daqThresholdSpin->setToolTip(
+        QStringLiteral("已启用 DAQ 通道的换算物理值严格大于该上限时触发告警与联锁。"));
+    daqAlarmForm->addRow(QStringLiteral("上限阈值"), m_daqThresholdSpin);
+
+    m_daqAlarmEnabledCheck = new QCheckBox(QStringLiteral("启用 DAQ 告警与联锁"));
+    m_daqAlarmEnabledCheck->setChecked(true);
+    m_daqAlarmEnabledCheck->setToolTip(
+        QStringLiteral("勾选后，DAQ 已启用通道超限时触发弹窗并参与 USG RF Out 联锁；取消勾选可关闭 DAQ 告警并解除 DAQ 联锁。"));
+    daqAlarmForm->addRow(m_daqAlarmEnabledCheck);
+
+    m_daqAlarmStateLabel = new QLabel;
+    daqAlarmForm->addRow(QStringLiteral("状态"), m_daqAlarmStateLabel);
+    m_daqMaxLabel = new QLabel;
+    daqAlarmForm->addRow(QStringLiteral("当前最大"), m_daqMaxLabel);
+    layout->addWidget(daqAlarmBox);
+
     // ---- DAQ export
     auto *exportBox = new QGroupBox(QStringLiteral("DAQ 数据导出"));
     auto *exportLayout = new QVBoxLayout(exportBox);
@@ -2381,6 +2660,9 @@ QWidget *MainWindow::buildDaqControlPanel()
     connect(m_daqExportButton, &QPushButton::clicked, this, &MainWindow::exportDaqCsv);
     connect(m_daqRangeModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &MainWindow::onDaqRangeModeChanged);
+    connect(m_daqThresholdSpin, QOverload<double>::of(&QDoubleSpinBox::valueChanged),
+            this, &MainWindow::onDaqThresholdChanged);
+    connect(m_daqAlarmEnabledCheck, &QCheckBox::toggled, this, &MainWindow::onDaqThresholdChanged);
     connect(m_daqStationSpin, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int) {
         if (!m_daqController->isRunning() && !m_daqController->isSyncingMetadata())
             m_daqController->setConfig(currentDaqConfig());
@@ -2454,6 +2736,13 @@ void MainWindow::setupDaqPlot(int channel, QCustomPlot *plot)
 {
     configurePlotBase(plot, kDaqChannelColors[channel], QStringLiteral("IN%1").arg(channel),
                       QStringLiteral("读数"), -10.0, 25.0, daqWindowSeconds());
+
+    auto *line = new QCPItemStraightLine(plot);
+    line->setPen(QPen(QColor(220, 0, 0), 1.2, Qt::DashLine));
+    line->setSelectable(false);
+    line->setClipToAxisRect(true);
+    m_daqThresholdLines[static_cast<size_t>(channel)] = line;
+
     connect(plot->xAxis, QOverload<const QCPRange &>::of(&QCPAxis::rangeChanged),
             this, &MainWindow::onDaqPlotXRangeChanged);
     connect(plot, &QCustomPlot::mousePress, this, &MainWindow::onDaqUserPlotInteraction);
@@ -2648,6 +2937,10 @@ void MainWindow::onDaqTableItemChanged(QTableWidgetItem *item)
     switch (item->column()) {
     case ColEnabled:
         cfg.enabled = (item->checkState() == Qt::Checked);
+        m_daqInterlock.setChannelEnabled(ch, cfg.enabled);
+        syncInterlockStateToUsg();
+        updateDaqAlarmStateLabel();
+        updateStatusBarLabels();
         layoutDirty = true;
         break;
     case ColPlot:
@@ -2713,8 +3006,37 @@ void MainWindow::setDaqChannelConfigForTest(int channel, const daq::ChannelConfi
         return;
     m_daqChannelConfigs[static_cast<size_t>(channel)] = config;
     m_daqController->setChannelConfig(channel, config);
+    m_daqInterlock.setChannelEnabled(channel, config.enabled);
+    syncInterlockStateToUsg();
     syncDaqTableFromConfig();
     rebuildDaqPlotLayout();
+    updateDaqAlarmStateLabel();
+    updateStatusBarLabels();
+}
+
+void MainWindow::setInterlockVerifyIntervalMsForTest(int ms)
+{
+    m_interlockVerifyIntervalMs = qMax(10, ms);
+    if (m_usgInterlockWatchTimer)
+        m_usgInterlockWatchTimer->setInterval(m_interlockVerifyIntervalMs);
+}
+
+void MainWindow::setInterlockOffRetryIntervalMsForTest(int ms)
+{
+    m_interlockOffRetryIntervalMs = qMax(0, ms);
+}
+
+void MainWindow::setDaqAlarmConfigForTest(bool enabled, double threshold)
+{
+    if (m_daqAlarmEnabledCheck) {
+        const QSignalBlocker b(m_daqAlarmEnabledCheck);
+        m_daqAlarmEnabledCheck->setChecked(enabled);
+    }
+    if (m_daqThresholdSpin) {
+        const QSignalBlocker b(m_daqThresholdSpin);
+        m_daqThresholdSpin->setValue(threshold);
+    }
+    onDaqThresholdChanged();
 }
 
 void MainWindow::injectDaqSampleForTest(const daq::Sample &sample)
@@ -2722,7 +3044,7 @@ void MainWindow::injectDaqSampleForTest(const daq::Sample &sample)
     onDaqSample(sample);
 }
 
-void MainWindow::updateDaqPlotTitle(int channel, const QString &statusSuffix)
+void MainWindow::updateDaqPlotTitle(int channel, const QString &statusSuffix, bool alarm)
 {
     QLabel *title = m_daqPlotTitles[static_cast<size_t>(channel)];
     if (!title)
@@ -2734,6 +3056,9 @@ void MainWindow::updateDaqPlotTitle(int channel, const QString &statusSuffix)
     if (!statusSuffix.isEmpty())
         nameText += QStringLiteral("    %1").arg(statusSuffix);
     title->setText(nameText);
+    title->setStyleSheet(alarm
+                             ? QStringLiteral("QLabel { background:#ffcdd2; color:#b71c1c; border-radius:3px; }")
+                             : QStringLiteral("QLabel { background:#eceff1; color:#37474f; border-radius:3px; }"));
 
     QCustomPlot *plot = m_daqPlots[static_cast<size_t>(channel)];
     if (plot) {
@@ -2972,6 +3297,7 @@ void MainWindow::toggleDaqAcquisition()
     m_daqController->setChannelConfigs(m_daqChannelConfigs);
     m_daqController->setConfig(cfg);
     m_daqController->resetStats();
+    m_daqAlarm.reset();
     m_daqErrorHandledInStart = false;
     if (!m_daqController->start(&error)) {
         if (!m_daqErrorHandledInStart)
@@ -3039,14 +3365,15 @@ void MainWindow::updateDaqTableRowFromReading(const daq::ChannelReading &reading
     if (reading.status == daq::ChannelStatus::Valid) {
         const QString valText = QStringLiteral("%1 %2")
                                     .arg(QString::number(reading.value, 'g', 6), reading.unit);
+        const bool above = m_daqAlarm.isEnabled() && m_daqAlarm.isAbove(reading);
         valItem->setText(valText);
-        valItem->setForeground(QBrush(QColor(0x1b, 0x5e, 0x20)));
+        valItem->setForeground(QBrush(above ? QColor(0xb7, 0x1c, 0x1c) : QColor(0x1b, 0x5e, 0x20)));
         elecItem->setText(elecText);
         elecItem->setToolTip(rawTip);
-        statusItem->setText(QStringLiteral("正常"));
-        statusItem->setBackground(QColor(0xe8, 0xf5, 0xe9));
-        statusItem->setForeground(QColor(0x1b, 0x5e, 0x20));
-        updateDaqPlotTitle(ch, valText);
+        statusItem->setText(above ? QStringLiteral("超限") : QStringLiteral("正常"));
+        statusItem->setBackground(above ? QColor(0xff, 0xcd, 0xd2) : QColor(0xe8, 0xf5, 0xe9));
+        statusItem->setForeground(above ? QColor(0xb7, 0x1c, 0x1c) : QColor(0x1b, 0x5e, 0x20));
+        updateDaqPlotTitle(ch, valText, above);
     } else if (reading.status == daq::ChannelStatus::Disabled) {
         valItem->setText(QStringLiteral("--"));
         valItem->setForeground(QBrush(QColor(0x75, 0x75, 0x75)));
@@ -3088,11 +3415,9 @@ void MainWindow::updateDaqTableStatusAll(const QString &text, const QColor &bg, 
 
 void MainWindow::onDaqSample(const daq::Sample &sample)
 {
-    // DAQ analog readings are strictly isolated from NTC alarm and USG interlock.
     m_daqHistory.append(sample);
     m_expSession.onDaqSampleRecorded();
     m_lastDaqSampleMs = sample.timestampMs;
-    updateStatusBarLabels();
 
     const double key = sample.timestampMs / 1000.0;
     m_daqHasPlotData = true;
@@ -3124,9 +3449,187 @@ void MainWindow::onDaqSample(const daq::Sample &sample)
         trimDaqChannelGraph(ch);
     }
 
+    updateDaqMaxLabel(&sample);
+
+    const bool wasInterlockActive = isAnyInterlockActive();
+    m_daqInterlock.evaluateSample(sample);
+    syncInterlockStateToUsg();
+    if (isAnyInterlockActive())
+        enforceOverTempInterlock(!wasInterlockActive);
+
+    daq::AlarmEvent event;
+    if (m_daqAlarm.evaluate(sample, &event))
+        raiseDaqAlarm(event, sample);
+    updateDaqAlarmStateLabel();
+    updateStatusBarLabels();
+
     updateDaqHistoryLabel();
     updateExperimentUiState();
     scheduleDaqReplot(!m_daqController->isRunning());
+}
+
+void MainWindow::onDaqThresholdChanged()
+{
+    const double newThreshold = m_daqThresholdSpin->value();
+    const bool enabled = m_daqAlarmEnabledCheck->isChecked();
+    m_daqAlarm.setThreshold(newThreshold);
+    m_daqAlarm.setEnabled(enabled);
+
+    const bool wasDaqInterlockActive = m_daqInterlock.isActive();
+    const bool wasAnyInterlockActive = isAnyInterlockActive();
+    m_daqInterlock.setEnabled(enabled);
+    m_daqInterlock.setThreshold(newThreshold);
+    const bool daqNewlyActive = !wasDaqInterlockActive && m_daqInterlock.isActive();
+    const bool anyNewlyActive = !wasAnyInterlockActive && isAnyInterlockActive();
+
+    syncInterlockStateToUsg();
+    if (isAnyInterlockActive())
+        enforceOverTempInterlock(anyNewlyActive);
+
+    if (daqNewlyActive) {
+        daq::AlarmEvent event;
+        daq::Sample snap;
+        if (m_daqInterlock.buildAlarmEvent(&event, &snap, true)) {
+            m_daqAlarm.latch();
+            raiseDaqAlarm(event, snap);
+        }
+    }
+
+    updateDaqAlarmStateLabel();
+    updateDaqThresholdLines();
+    updateStatusBarLabels();
+}
+
+void MainWindow::updateDaqThresholdLines()
+{
+    const double value = m_daqAlarm.threshold();
+    for (int ch = 0; ch < daq::kChannelCount; ++ch) {
+        QCPItemStraightLine *line = m_daqThresholdLines[static_cast<size_t>(ch)];
+        if (!line)
+            continue;
+        line->point1->setCoords(0.0, value);
+        line->point2->setCoords(1.0, value);
+        line->setVisible(m_daqAlarm.isEnabled());
+    }
+    scheduleDaqReplot(true);
+}
+
+void MainWindow::updateDaqAlarmStateLabel()
+{
+    if (!m_daqAlarmStateLabel)
+        return;
+    if (m_daqAlarm.isEnabled() && m_daqAlarm.isLatched()) {
+        m_daqAlarmStateLabel->setText(QStringLiteral("<b style='color:#b71c1c'>超限中</b>"));
+    } else if (m_daqInterlock.isActive()) {
+        QStringList chNames;
+        for (int ch : m_daqInterlock.latchedChannels())
+            chNames << QStringLiteral("IN%1").arg(ch);
+        m_daqAlarmStateLabel->setText(
+            QStringLiteral("<b style='color:#b71c1c'>超限联锁中 (%1)</b>").arg(chNames.join(QStringLiteral("/"))));
+    } else if (!m_daqAlarm.isEnabled()) {
+        m_daqAlarmStateLabel->setText(QStringLiteral("<span style='color:#757575'>告警与联锁已关闭</span>"));
+    } else {
+        m_daqAlarmStateLabel->setText(QStringLiteral("<span style='color:#1b5e20'>正常</span>"));
+    }
+}
+
+void MainWindow::updateDaqMaxLabel(const daq::Sample *sample)
+{
+    if (!m_daqMaxLabel)
+        return;
+    double maxVal = 0.0;
+    int maxCh = -1;
+    if (sample && daq::DaqAlarmMonitor::maxValid(*sample, &maxVal, &maxCh)) {
+        const daq::ChannelReading &r = sample->channels[static_cast<size_t>(maxCh)];
+        const QString unitSuffix = r.unit.isEmpty() ? QString() : QStringLiteral(" %1").arg(r.unit);
+        m_daqMaxLabel->setText(QStringLiteral("IN%1  %2%3")
+                                   .arg(maxCh)
+                                   .arg(QString::number(maxVal, 'g', 6), unitSuffix));
+    } else {
+        m_daqMaxLabel->setText(QStringLiteral("--"));
+    }
+}
+
+void MainWindow::raiseDaqAlarm(const daq::AlarmEvent &event, const daq::Sample &sample)
+{
+    auto formatChVal = [&sample](int ch) {
+        const daq::ChannelReading &r = sample.channels[static_cast<size_t>(ch)];
+        QString label = QStringLiteral("IN%1").arg(ch);
+        if (!r.name.isEmpty() && r.name != label)
+            label += QStringLiteral("(%1)").arg(r.name);
+        const QString val = r.unit.isEmpty()
+            ? QString::number(r.value, 'g', 6)
+            : QStringLiteral("%1 %2").arg(QString::number(r.value, 'g', 6), r.unit);
+        return QStringLiteral("%1 %2").arg(label, val);
+    };
+
+    QStringList exceeded;
+    for (int ch : event.exceededChannels)
+        exceeded << formatChVal(ch);
+
+    const QString triggerLine = event.triggeredByThresholdChange
+        ? QStringLiteral("触发方式：阈值变更触发（基于已有最新有效读数）\n")
+        : QString();
+    const QString timeLabel = event.triggeredByThresholdChange
+        ? QStringLiteral("原读数采样时间：%1\n")
+        : QStringLiteral("时间：%1\n");
+    const QString text =
+        QStringLiteral("检测到 DAQ 通道数值超过上限阈值！\n\n"
+                       "%1%2"
+                       "超限通道：%3\n"
+                       "当前最大：%4\n"
+                       "告警阈值：%5（严格大于时触发）\n\n"
+                       "读数回落到阈值及以下后，再次超限会重新提醒。")
+            .arg(triggerLine)
+            .arg(timeLabel.arg(formatLocalTime(event.timestampMs)))
+            .arg(exceeded.join(QStringLiteral("，")))
+            .arg(formatChVal(event.maxChannel))
+            .arg(QString::number(event.threshold, 'g', 6));
+
+    if (!m_daqAlarmBox) {
+        m_daqAlarmBox = new QDialog(this);
+        m_daqAlarmBox->setAttribute(Qt::WA_DeleteOnClose);
+        m_daqAlarmBox->setWindowTitle(QStringLiteral("DAQ 超限警告"));
+        m_daqAlarmBox->setWindowModality(Qt::NonModal);
+        m_daqAlarmBox->setModal(false);
+
+        auto *layout = new QVBoxLayout(m_daqAlarmBox);
+        auto *body = new QHBoxLayout;
+        auto *iconLabel = new QLabel;
+        const int iconSize = style()->pixelMetric(QStyle::PM_MessageBoxIconSize, nullptr, m_daqAlarmBox);
+        iconLabel->setPixmap(style()->standardIcon(QStyle::SP_MessageBoxWarning, nullptr, m_daqAlarmBox)
+                                 .pixmap(iconSize, iconSize));
+        iconLabel->setAlignment(Qt::AlignTop | Qt::AlignHCenter);
+
+        m_daqAlarmDialogLabel = new QLabel(text);
+        m_daqAlarmDialogLabel->setWordWrap(true);
+        m_daqAlarmDialogLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        m_daqAlarmDialogLabel->setMinimumWidth(340);
+
+        body->addWidget(iconLabel);
+        body->addSpacing(12);
+        body->addWidget(m_daqAlarmDialogLabel, 1);
+        layout->addLayout(body);
+
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok);
+        connect(buttons, &QDialogButtonBox::accepted, m_daqAlarmBox, &QDialog::accept);
+        layout->addWidget(buttons);
+        m_daqAlarmBox->show();
+    } else if (m_daqAlarmDialogLabel) {
+        m_daqAlarmDialogLabel->setText(text);
+        if (m_daqAlarmBox->isMinimized())
+            m_daqAlarmBox->setWindowState(m_daqAlarmBox->windowState() & ~Qt::WindowMinimized);
+        if (!m_daqAlarmBox->isVisible())
+            m_daqAlarmBox->show();
+    }
+    m_daqAlarmBox->raise();
+    m_daqAlarmBox->activateWindow();
+    QApplication::beep();
+    appendLog(QStringLiteral("DAQ 超限%1：%2，阈值 %3")
+                  .arg(event.triggeredByThresholdChange ? QStringLiteral("（阈值变更触发）") : QString())
+                  .arg(exceeded.join(QStringLiteral("，")))
+                  .arg(QString::number(event.threshold, 'g', 6)),
+              QColor(200, 0, 0));
 }
 
 void MainWindow::onDaqRequestTimedOut(qint64 timestampMs, int)
@@ -3189,6 +3692,10 @@ void MainWindow::resetDaqData()
         updateDaqPlotTitle(ch);
     }
     m_updatingDaqTable = false;
+    m_daqAlarm.reset();
+    updateDaqMaxLabel(nullptr);
+    updateDaqAlarmStateLabel();
+    updateStatusBarLabels();
     updateDaqHistoryLabel();
     updateExperimentUiState();
     appendLog(QStringLiteral("DAQ 历史数据已清空"));
@@ -3607,22 +4114,28 @@ void MainWindow::updateStatusBarLabels()
     if (m_connectionLabel) {
         const bool ntcOpen = m_serial->isOpen();
         const bool ntcRun = m_controller->isRunning();
+        const bool ntcInterlock = m_interlock.isActive();
         QString ntcText = ntcOpen
             ? QStringLiteral("NTC: ● %1 (%2)").arg(m_serial->portName(),
                                                   ntcRun ? QStringLiteral("采集中") : QStringLiteral("空闲"))
             : QStringLiteral("NTC: ● 未连接");
         if (m_lastNtcSampleMs >= 0)
             ntcText += QStringLiteral(" · %1").arg(formatShortTime(m_lastNtcSampleMs));
+        if (ntcInterlock)
+            ntcText += QStringLiteral(" · [超温联锁]");
         m_connectionLabel->setText(ntcText);
-        m_connectionLabel->setStyleSheet(ntcOpen ? (ntcRun ? QStringLiteral("color:#1b5e20;")
-                                                           : QStringLiteral("color:#0d47a1;"))
-                                                 : QStringLiteral("color:#757575;"));
+        m_connectionLabel->setStyleSheet(ntcInterlock
+                                             ? QStringLiteral("color:#b71c1c; font-weight:bold;")
+                                             : (ntcOpen ? (ntcRun ? QStringLiteral("color:#1b5e20;")
+                                                                  : QStringLiteral("color:#0d47a1;"))
+                                                        : QStringLiteral("color:#757575;")));
     }
 
     if (m_daqConnectionLabel) {
         const bool daqOpen = m_daqSerial->isOpen();
         const bool daqRun = m_daqController->isRunning();
         const bool daqSync = m_daqController->isSyncingMetadata();
+        const bool daqInterlock = m_daqInterlock.isActive();
         QString daqState = QStringLiteral("空闲");
         if (daqSync)
             daqState = QStringLiteral("同步中");
@@ -3633,10 +4146,14 @@ void MainWindow::updateStatusBarLabels()
             : QStringLiteral("DAQ: ● 未连接");
         if (m_lastDaqSampleMs >= 0)
             daqText += QStringLiteral(" · %1").arg(formatShortTime(m_lastDaqSampleMs));
+        if (daqInterlock)
+            daqText += QStringLiteral(" · [超限联锁]");
         m_daqConnectionLabel->setText(daqText);
-        m_daqConnectionLabel->setStyleSheet(daqOpen ? (daqRun ? QStringLiteral("color:#1b5e20;")
-                                                              : QStringLiteral("color:#0d47a1;"))
-                                                    : QStringLiteral("color:#757575;"));
+        m_daqConnectionLabel->setStyleSheet(daqInterlock
+                                                ? QStringLiteral("color:#b71c1c; font-weight:bold;")
+                                                : (daqOpen ? (daqRun ? QStringLiteral("color:#1b5e20;")
+                                                                     : QStringLiteral("color:#0d47a1;"))
+                                                           : QStringLiteral("color:#757575;")));
     }
 
     if (m_statsLabel) {
@@ -3748,6 +4265,7 @@ void MainWindow::startAllAcquisitions()
         m_daqController->setChannelConfigs(m_daqChannelConfigs);
         m_daqController->setConfig(daqCfg);
         m_daqController->resetStats();
+        m_daqAlarm.reset();
         m_daqErrorHandledInStart = false;
         if (m_daqController->start(&err)) {
             daqStarted = true;

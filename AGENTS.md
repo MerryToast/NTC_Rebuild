@@ -32,6 +32,7 @@ mingw32-make.exe -j4
 - `src/app/`：Qt Widgets 桌面主程序（纯代码界面，`MainWindow.*`、`main.cpp`）。
 - `tests/`：基于 `QtTest` 的离线核心测试（`tst_core.cpp` + `FakeSerialDevice`）。
 - `third_party/qcustomplot/`：复用的 QCustomPlot 2.1.0 源码（普通 `QWidget` 绘制，不启用 `QCUSTOMPLOT_USE_OPENGL`，不使用原生 `QtCharts`）。修改前须先核对 `SOURCE.txt`。
+- `analysis/`：原 C# V1.7 静态反编译参考、离线探针 `qt_probe` 及交接/可行性文档，保持只读参考。
 
 ## 3. 测试与硬件边界
 

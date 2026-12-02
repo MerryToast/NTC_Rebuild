@@ -3,6 +3,9 @@
 namespace ntc {
 namespace daq {
 
+constexpr int DaqHistory::kChunkSize;
+constexpr int DaqHistory::kDefaultMaxSamples;
+
 const Sample &DaqHistory::Snapshot::at(int index) const
 {
     Q_ASSERT(index >= 0 && index < totalSize);

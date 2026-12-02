@@ -1,0 +1,14 @@
+QT += core widgets serialport printsupport
+TEMPLATE = app
+TARGET = qt_probe
+CONFIG += console c++11 release
+CONFIG -= app_bundle debug_and_release
+SOURCES += main.cpp
+INCLUDEPATH += $$PWD/../../third_party/qcustomplot
+SOURCES += $$PWD/../../third_party/qcustomplot/qcustomplot.cpp
+HEADERS += $$PWD/../../third_party/qcustomplot/qcustomplot.h
+DESTDIR = build
+OBJECTS_DIR = build/obj
+MOC_DIR = build/moc
+RCC_DIR = build/rcc
+UI_DIR = build/ui

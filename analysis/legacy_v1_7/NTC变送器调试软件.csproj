@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk.WindowsDesktop">
+  <PropertyGroup>
+    <AssemblyName>NTC变送器调试软件</AssemblyName>
+    <GenerateAssemblyInfo>False</GenerateAssemblyInfo>
+    <OutputType>WinExe</OutputType>
+    <UseWindowsForms>True</UseWindowsForms>
+    <TargetFramework>net48</TargetFramework>
+  </PropertyGroup>
+  <PropertyGroup>
+    <LangVersion>12.0</LangVersion>
+    <AllowUnsafeBlocks>True</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <PropertyGroup>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup />
+  <ItemGroup>
+    <Reference Include="EPPlus">
+      <HintPath>..\..\..\..\张寅楠\01.实验室项目\21.华为射频发热\03.测试平台\上位机\NTC上位机软件-V1.7\EPPlus.dll</HintPath>
+    </Reference>
+    <Reference Include="NPOI">
+      <HintPath>..\..\..\..\张寅楠\01.实验室项目\21.华为射频发热\03.测试平台\上位机\NTC上位机软件-V1.7\NPOI.dll</HintPath>
+    </Reference>
+    <Reference Include="System.Core" />
+    <Reference Include="NPOI.OOXML">
+      <HintPath>..\..\..\..\张寅楠\01.实验室项目\21.华为射频发热\03.测试平台\上位机\NTC上位机软件-V1.7\NPOI.OOXML.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+</Project>

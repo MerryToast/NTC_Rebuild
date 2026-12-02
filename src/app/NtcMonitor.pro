@@ -18,3 +18,4 @@ SOURCES += \
     main.cpp \
     MainWindow.cpp
 
+win32:RC_ICONS = ../../analysis/legacy_v1_7/app.ico

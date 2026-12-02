@@ -1,6 +1,7 @@
 QCustomPlot 2.1.0
 
-Copied from another local Qt project. The original source path is not included.
+Copied from:
+E:\QT_learn\01HUAWEI_Qt_verision\HUAWEI_Multiphysics_Qtver1d92
 
 Files: qcustomplot.h, qcustomplot.cpp
 The original copyright and license notices remain in both files.
@@ -20,4 +21,4 @@ The four-channel NTC plot plan uses the regular QWidget painter backend.
 QCUSTOMPLOT_USE_OPENGL is not required for this integration.
 Existing .o/.obj and moc outputs from the source project were not copied.
 
-The source was validated with a local offline Qt probe; probe artifacts are not included.
+Validation: analysis/qt_probe builds the copied source and creates four independent plots.

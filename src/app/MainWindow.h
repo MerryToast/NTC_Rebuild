@@ -3,6 +3,7 @@
 
 #include "AcquisitionController.h"
 #include "AlarmMonitor.h"
+#include "DaqAlarmMonitor.h"
 #include "DaqController.h"
 #include "DaqHistory.h"
 #include "DaqTypes.h"
@@ -13,6 +14,7 @@
 
 #include "qcustomplot.h"
 
+#include <QElapsedTimer>
 #include <QFutureWatcher>
 #include <QMainWindow>
 #include <QMessageBox>
@@ -81,16 +83,23 @@ public:
     void injectSampleForTest(const ntc::Sample &sample) { onSample(sample); }
     void stopAcquisitionForTest(const QString &reason = QStringLiteral("test")) { stopAcquisition(reason); }
     void resetDataForTest() { resetData(); }
-    bool isOverTempInterlockActiveForTest() const { return m_interlock.isActive(); }
+    bool isOverTempInterlockActiveForTest() const { return isAnyInterlockActive(); }
+    bool isNtcInterlockActiveForTest() const { return m_interlock.isActive(); }
+    bool isDaqInterlockActiveForTest() const { return m_daqInterlock.isActive(); }
     const ntc::SampleHistory &history() const { return m_history; }
     QCustomPlot *plot(int channel) const { return m_plots[static_cast<size_t>(channel)]; }
     ntc::usg::UsgController *usgController() const { return m_usg; }
 
     void injectDaqSampleForTest(const ntc::daq::Sample &sample);
+    void stopDaqAcquisitionForTest(const QString &reason = QStringLiteral("test")) { stopDaqAcquisition(reason); }
+    void resetDaqDataForTest() { resetDaqData(); }
+    void setDaqAlarmConfigForTest(bool enabled, double threshold);
     const ntc::daq::DaqHistory &daqHistory() const { return m_daqHistory; }
     QCustomPlot *daqPlot(int channel) const { return m_daqPlots[static_cast<size_t>(channel)]; }
     ntc::daq::DaqController *daqController() const { return m_daqController; }
     void setDaqChannelConfigForTest(int channel, const ntc::daq::ChannelConfig &config);
+    void setInterlockVerifyIntervalMsForTest(int ms);
+    void setInterlockOffRetryIntervalMsForTest(int ms);
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -126,6 +135,7 @@ private slots:
     void exportDaqCsv();
     void onDaqExportFinished();
     void onDaqRangeModeChanged();
+    void onDaqThresholdChanged();
     void onDaqTableItemChanged(QTableWidgetItem *item);
     void onDaqTableRangeComboChanged(int channel);
 
@@ -173,6 +183,10 @@ private slots:
     void onUsgOperationFailed(const QString &error);
     void onUsgConnectionLost(const QString &error);
     void onUsgEmergencyOffTriggered(const QString &reason);
+    void onUsgEmergencyOffConfirmed();
+    void onUsgEmergencyOffFailed(const QString &error, const ntc::usg::UsgController::State &state);
+    void onUsgRfOutputVerifyFailed(const QString &error);
+    void onUsgInterlockWatchTimeout();
 
 private:
     enum class ChannelState {
@@ -209,7 +223,12 @@ private:
     void updateThresholdLines();
     void updateMaxLabel(const ntc::Sample *sample);
     QString buildInterlockReason() const;
+    bool isAnyInterlockActive() const;
     void enforceOverTempInterlock(bool newlyActive);
+    void syncInterlockStateToUsg();
+    void requestInterlockRfOff(bool immediate);
+    void showOrUpdateInterlockFaultDialog(const QString &error, const ntc::usg::UsgController::State &state);
+    void resetInterlockOffFaultState(bool closeDialog);
     void setChannelDisplay(int channel, const QString &value, ChannelState state);
     void appendPlotGap(double key);
     void trimChannelGraph(int channel);
@@ -230,7 +249,11 @@ private:
     void updateDaqRangeColumnDisplay();
     void updateDaqTableRowFromReading(const ntc::daq::ChannelReading &reading);
     void updateDaqTableStatusAll(const QString &text, const QColor &bg, const QColor &fg);
-    void updateDaqPlotTitle(int channel, const QString &statusSuffix = QString());
+    void updateDaqPlotTitle(int channel, const QString &statusSuffix = QString(), bool alarm = false);
+    void updateDaqAlarmStateLabel();
+    void updateDaqThresholdLines();
+    void updateDaqMaxLabel(const ntc::daq::Sample *sample);
+    void raiseDaqAlarm(const ntc::daq::AlarmEvent &event, const ntc::daq::Sample &sample);
     void rebuildDaqPlotLayout();
     void scheduleDaqReplot(bool immediate = false);
     void appendDaqPlotGap(double key);
@@ -316,6 +339,12 @@ private:
     QPushButton *m_daqStartButton = nullptr;
     QPushButton *m_daqClearButton = nullptr;
 
+    // DAQ alarm widgets
+    QDoubleSpinBox *m_daqThresholdSpin = nullptr;
+    QCheckBox *m_daqAlarmEnabledCheck = nullptr;
+    QLabel *m_daqAlarmStateLabel = nullptr;
+    QLabel *m_daqMaxLabel = nullptr;
+
     // DAQ export widgets
     QLabel *m_daqHistoryLabel = nullptr;
     QPushButton *m_daqExportButton = nullptr;
@@ -334,6 +363,7 @@ private:
     std::array<QFrame *, ntc::daq::kChannelCount> m_daqPlotCells{};
     std::array<QLabel *, ntc::daq::kChannelCount> m_daqPlotTitles{};
     std::array<QCustomPlot *, ntc::daq::kChannelCount> m_daqPlots{};
+    std::array<QCPItemStraightLine *, ntc::daq::kChannelCount> m_daqThresholdLines{};
 
     // Experiment shortcut bar
     QLineEdit *m_expPrefixEdit = nullptr;
@@ -379,6 +409,10 @@ private:
     ntc::AlarmMonitor m_alarm;
     QPointer<QDialog> m_alarmBox;
     QPointer<QLabel> m_alarmDialogLabel;
+    ntc::daq::DaqAlarmMonitor m_daqAlarm;
+    ntc::daq::DaqOverLimitInterlock m_daqInterlock;
+    QPointer<QDialog> m_daqAlarmBox;
+    QPointer<QLabel> m_daqAlarmDialogLabel;
 
     QFutureWatcher<ExportResult> m_exportWatcher;
     QFutureWatcher<ExportResult> m_daqExportWatcher;
@@ -392,6 +426,15 @@ private:
     ntc::OverTempInterlock m_interlock;
     bool m_usgWasConnectedForInterlock = false;
     bool m_usgWasRfOnForInterlock = false;
+    bool m_usgWasRfUnknownForInterlock = false;
+    QTimer *m_usgInterlockWatchTimer = nullptr;
+    int m_interlockVerifyIntervalMs = 2000;
+    int m_interlockOffRetryIntervalMs = 3000;
+    QElapsedTimer m_interlockOffRetryTimer;
+    bool m_interlockOffFailureActive = false;
+    int m_interlockOffFailureCount = 0;
+    QPointer<QDialog> m_usgInterlockFaultBox;
+    QPointer<QLabel> m_usgInterlockFaultLabel;
     bool m_settingsLoaded = false;
     bool m_acqErrorHandledInStart = false;
     bool m_daqErrorHandledInStart = false;

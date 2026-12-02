@@ -12,9 +12,13 @@ namespace usg {
 namespace detail {
 
 ScpiWorker::ScpiWorker(std::unique_ptr<IScpiBackend> backend,
-                       std::shared_ptr<std::atomic<qint32>> sharedMaxLevelCentiDbm)
+                       std::shared_ptr<std::atomic<qint32>> sharedMaxLevelCentiDbm,
+                       std::shared_ptr<std::atomic<quint64>> sharedRfOnCancelEpoch,
+                       std::shared_ptr<std::atomic<bool>> sharedRfOnBlocked)
     : m_backend(std::move(backend))
     , m_sharedMaxLevelCentiDbm(std::move(sharedMaxLevelCentiDbm))
+    , m_sharedRfOnCancelEpoch(std::move(sharedRfOnCancelEpoch))
+    , m_sharedRfOnBlocked(std::move(sharedRfOnBlocked))
 {
 }
 
@@ -27,6 +31,13 @@ ScpiWorker::~ScpiWorker()
 void ScpiWorker::setSharedMaxLevelLimit(std::shared_ptr<std::atomic<qint32>> sharedMaxLevelCentiDbm)
 {
     m_sharedMaxLevelCentiDbm = std::move(sharedMaxLevelCentiDbm);
+}
+
+void ScpiWorker::setSharedRfOnGuards(std::shared_ptr<std::atomic<quint64>> sharedRfOnCancelEpoch,
+                                     std::shared_ptr<std::atomic<bool>> sharedRfOnBlocked)
+{
+    m_sharedRfOnCancelEpoch = std::move(sharedRfOnCancelEpoch);
+    m_sharedRfOnBlocked = std::move(sharedRfOnBlocked);
 }
 
 IScpiBackend *ScpiWorker::ensureBackend()
@@ -112,6 +123,7 @@ void ScpiWorker::execute(const UsgJob &job)
     res.type = job.type;
     res.resource = job.resource;
     res.reason = job.reason;
+    res.isEmergencyOff = job.isEmergencyOff;
 
     if (job.type == UsgJob::Type::Disconnect && !m_backend) {
         if (job.turnOffRfOnDisconnect) {
@@ -204,6 +216,32 @@ void ScpiWorker::execute(const UsgJob &job)
         res.ok = true;
         break;
     }
+    case UsgJob::Type::VerifyRfOutput: {
+        if (!m_backend->isOpen()) {
+            res.transportFailed = true;
+            res.error = QStringLiteral("设备未连接");
+            break;
+        }
+        QByteArray reply;
+        if (!queryCommand(buildQueryRfOutputCommand(), &reply, &res.error)) {
+            res.transportFailed = true;
+            m_backend->close();
+            break;
+        }
+        res.rfOutputChecked = true;
+        bool rfOn = false;
+        if (parseRfOutputResponse(reply, &rfOn)) {
+            res.hasRfOutput = true;
+            res.rfOutputOn = rfOn;
+            res.ok = true;
+        } else {
+            res.hasRfOutput = false;
+            res.rfOutputOn = false;
+            res.ok = false;
+            res.error = QStringLiteral("无法解析 RF Out 状态回读：%1").arg(QString::fromUtf8(reply).trimmed());
+        }
+        break;
+    }
     case UsgJob::Type::SetFrequency: {
         if (!m_backend->isOpen()) {
             res.transportFailed = true;
@@ -282,6 +320,21 @@ void ScpiWorker::execute(const UsgJob &job)
             break;
         }
 
+        auto isRfOnRevoked = [this, &job]() {
+            const bool epochChanged = m_sharedRfOnCancelEpoch
+                && m_sharedRfOnCancelEpoch->load(std::memory_order_acquire) != job.rfOnEpoch;
+            const bool blocked = m_sharedRfOnBlocked
+                && m_sharedRfOnBlocked->load(std::memory_order_acquire);
+            return epochChanged || blocked;
+        };
+
+        if (isRfOnRevoked()) {
+            res.rejected = true;
+            res.ok = false;
+            res.error = QStringLiteral("安全联锁或紧急关断已生效，已取消开启 RF Out。");
+            break;
+        }
+
         // Always re-read live instrument level inside the same serialized worker job before RF ON.
         QByteArray levelReply;
         if (!queryCommand(buildQueryLevelCommand(), &levelReply, &res.error)) {
@@ -312,6 +365,13 @@ void ScpiWorker::execute(const UsgJob &job)
             break;
         }
 
+        if (isRfOnRevoked()) {
+            res.rejected = true;
+            res.ok = false;
+            res.error = QStringLiteral("安全联锁或紧急关断已生效，已在发送开启命令前中止开启 RF Out。");
+            break;
+        }
+
         if (!sendCommand(buildSetRfOutputCommand(true), &res.error)) {
             res.transportFailed = true;
             m_backend->close();
@@ -333,11 +393,15 @@ void ScpiWorker::execute(const UsgJob &job)
         }
         checkSystemError(&res);
 
-        // If safety ceiling was lowered below live level mid-command, immediately turn RF back OFF.
+        // If safety ceiling was lowered below live level or interlock/emergency-off became active mid-command,
+        // immediately turn RF back OFF inside the same serialized worker job.
         const qint32 limitAfterOn = m_sharedMaxLevelCentiDbm
             ? m_sharedMaxLevelCentiDbm->load(std::memory_order_acquire)
             : limitBeforeOn;
-        if (!res.transportFailed && res.hasRfOutput && res.rfOutputOn && liveCentiDbm > limitAfterOn) {
+        const bool ceilingViolatedAfterOn = liveCentiDbm > limitAfterOn;
+        const bool revokedAfterOn = isRfOnRevoked();
+        if (!res.transportFailed && res.hasRfOutput && res.rfOutputOn
+            && (ceilingViolatedAfterOn || revokedAfterOn)) {
             const RfOffResult off = turnOffRfAndVerify(true);
             res.transportFailed = off.transportFailed;
             res.hasRfOutput = off.hasRfOutput;
@@ -345,7 +409,14 @@ void ScpiWorker::execute(const UsgJob &job)
             res.deviceError = off.deviceError;
             res.rejected = !off.transportFailed;
             res.ok = false;
-            if (off.confirmedOff) {
+            if (revokedAfterOn) {
+                if (off.confirmedOff) {
+                    res.error = QStringLiteral("开启期间安全联锁或紧急关断生效，已立即自动关闭 RF Out。");
+                } else {
+                    res.error = QStringLiteral("开启期间安全联锁或紧急关断生效，尝试立即关闭 RF Out 失败：%1")
+                                    .arg(off.error);
+                }
+            } else if (off.confirmedOff) {
                 res.error = QStringLiteral("开启期间安全上限被下调至 %1 dBm（当前电平 %2 dBm），已立即自动关闭 RF Out。")
                                 .arg(formatCentiDbm(limitAfterOn), formatCentiDbm(liveCentiDbm));
             } else {
@@ -461,13 +532,15 @@ void ScpiWorker::shutdownBackend(bool turnOffRfFirst, RfOffResult *outResult)
 UsgController::UsgController(QObject *parent)
     : QObject(parent)
     , m_sharedMaxLevelCentiDbm(std::make_shared<std::atomic<qint32>>(kDefaultMaxLimitCentiDbm))
+    , m_sharedRfOnCancelEpoch(std::make_shared<std::atomic<quint64>>(0))
+    , m_sharedRfOnBlocked(std::make_shared<std::atomic<bool>>(false))
 {
     qRegisterMetaType<State>("ntc::usg::UsgController::State");
     qRegisterMetaType<RfOffResult>("ntc::usg::RfOffResult");
     qRegisterMetaType<detail::UsgJob>("ntc::usg::detail::UsgJob");
     qRegisterMetaType<detail::UsgJobResult>("ntc::usg::detail::UsgJobResult");
 
-    m_worker = new detail::ScpiWorker(nullptr, m_sharedMaxLevelCentiDbm);
+    m_worker = new detail::ScpiWorker(nullptr, m_sharedMaxLevelCentiDbm, m_sharedRfOnCancelEpoch, m_sharedRfOnBlocked);
     m_worker->moveToThread(&m_workerThread);
 
     connect(&m_workerThread, &QThread::finished, m_worker, &QObject::deleteLater);
@@ -520,6 +593,35 @@ void UsgController::setMaxLevelCentiDbm(qint32 centiDbm)
     emit maxLevelLimitChanged(m_maxLevelCentiDbm);
 }
 
+void UsgController::setRfOnBlocked(bool blocked)
+{
+    if (m_sharedRfOnBlocked)
+        m_sharedRfOnBlocked->store(blocked, std::memory_order_release);
+    if (blocked) {
+        if (m_sharedRfOnCancelEpoch)
+            m_sharedRfOnCancelEpoch->fetch_add(1, std::memory_order_acq_rel);
+        m_queue.erase(
+            std::remove_if(m_queue.begin(), m_queue.end(), [](const detail::UsgJob &j) {
+                return j.type == detail::UsgJob::Type::SetRfOutput && j.rfOutputOn;
+            }),
+            m_queue.end());
+    }
+}
+
+bool UsgController::isRfOnBlocked() const
+{
+    return m_sharedRfOnBlocked && m_sharedRfOnBlocked->load(std::memory_order_acquire);
+}
+
+bool UsgController::hasPendingRfOn() const
+{
+    if (m_busy && m_activeJob.type == detail::UsgJob::Type::SetRfOutput && m_activeJob.rfOutputOn)
+        return true;
+    return std::any_of(m_queue.cbegin(), m_queue.cend(), [](const detail::UsgJob &j) {
+        return j.type == detail::UsgJob::Type::SetRfOutput && j.rfOutputOn;
+    });
+}
+
 void UsgController::refreshResources()
 {
     detail::UsgJob job;
@@ -560,6 +662,9 @@ void UsgController::disconnectDevice(bool turnOffRfFirst)
             turnOffRfFirst = true;
     }
 
+    if (turnOffRfFirst && m_sharedRfOnCancelEpoch)
+        m_sharedRfOnCancelEpoch->fetch_add(1, std::memory_order_acq_rel);
+
     m_queue.clear();
 
     detail::UsgJob job;
@@ -576,6 +681,23 @@ bool UsgController::syncStatus()
     }
     detail::UsgJob job;
     job.type = detail::UsgJob::Type::SyncStatus;
+    enqueueJob(job);
+    return true;
+}
+
+bool UsgController::verifyRfOutputStatus()
+{
+    if (m_shuttingDown || !m_state.connected)
+        return false;
+    const bool alreadyActive = m_busy && m_activeJob.type == detail::UsgJob::Type::VerifyRfOutput;
+    const bool alreadyQueued = std::any_of(m_queue.cbegin(), m_queue.cend(), [](const detail::UsgJob &j) {
+        return j.type == detail::UsgJob::Type::VerifyRfOutput;
+    });
+    if (alreadyActive || alreadyQueued)
+        return true;
+
+    detail::UsgJob job;
+    job.type = detail::UsgJob::Type::VerifyRfOutput;
     enqueueJob(job);
     return true;
 }
@@ -628,6 +750,10 @@ bool UsgController::setRfOutput(bool on, const QString &reason)
         return false;
     }
     if (on) {
+        if (isRfOnBlocked()) {
+            emit operationRejected(QStringLiteral("安全联锁已生效，禁止开启 RF Out。"));
+            return false;
+        }
         if (!m_state.hasLevel) {
             emit operationRejected(
                 QStringLiteral("尚未读取到有效的 dBm 电平值，请先点击“设置电平”下发安全 dBm 电平后再开启 RF Out。"));
@@ -645,6 +771,7 @@ bool UsgController::setRfOutput(bool on, const QString &reason)
     job.type = detail::UsgJob::Type::SetRfOutput;
     job.rfOutputOn = on;
     job.maxLevelCentiDbm = m_maxLevelCentiDbm;
+    job.rfOnEpoch = m_sharedRfOnCancelEpoch ? m_sharedRfOnCancelEpoch->load(std::memory_order_acquire) : 0;
     job.reason = reason;
     enqueueJob(job);
     return true;
@@ -652,6 +779,10 @@ bool UsgController::setRfOutput(bool on, const QString &reason)
 
 void UsgController::emergencyRfOff(const QString &reason)
 {
+    // Always bump cancel epoch before any early returns so an in-flight RF ON aborts before sending ON.
+    if (m_sharedRfOnCancelEpoch)
+        m_sharedRfOnCancelEpoch->fetch_add(1, std::memory_order_acq_rel);
+
     const bool activeIsConnect = m_busy && m_activeJob.type == detail::UsgJob::Type::Connect;
     const bool activeIsDisconnect = m_busy && m_activeJob.type == detail::UsgJob::Type::Disconnect;
     const bool activeIsRfOff =
@@ -673,6 +804,7 @@ void UsgController::emergencyRfOff(const QString &reason)
             return j.type == detail::UsgJob::Type::SetFrequency
                 || j.type == detail::UsgJob::Type::SetLevel
                 || j.type == detail::UsgJob::Type::SyncStatus
+                || j.type == detail::UsgJob::Type::VerifyRfOutput
                 || (j.type == detail::UsgJob::Type::SetRfOutput && j.rfOutputOn);
         }),
         m_queue.end());
@@ -696,6 +828,7 @@ void UsgController::emergencyRfOff(const QString &reason)
     detail::UsgJob job;
     job.type = detail::UsgJob::Type::SetRfOutput;
     job.rfOutputOn = false;
+    job.isEmergencyOff = true;
     job.reason = reason;
 
     const auto connectIt = findFirst(detail::UsgJob::Type::Connect);
@@ -819,6 +952,7 @@ void UsgController::purgeDeviceJobsFromQueue()
     m_queue.erase(
         std::remove_if(m_queue.begin(), m_queue.end(), [](const detail::UsgJob &j) {
             return j.type == detail::UsgJob::Type::SyncStatus
+                || j.type == detail::UsgJob::Type::VerifyRfOutput
                 || j.type == detail::UsgJob::Type::SetFrequency
                 || j.type == detail::UsgJob::Type::SetLevel
                 || j.type == detail::UsgJob::Type::SetRfOutput
@@ -858,6 +992,7 @@ void UsgController::onWorkerFinished(const detail::UsgJobResult &result)
 
     if (result.transportFailed) {
         const bool rfUnknown = (m_activeJob.type == detail::UsgJob::Type::SetRfOutput)
+            || (m_activeJob.type == detail::UsgJob::Type::VerifyRfOutput)
             || (m_activeJob.type == detail::UsgJob::Type::Disconnect && m_activeJob.turnOffRfOnDisconnect)
             || (m_state.connected && (!m_state.hasRfOutput || m_state.rfOutputOn))
             || m_state.rfStateUnknown;
@@ -945,6 +1080,15 @@ void UsgController::onWorkerFinished(const detail::UsgJobResult &result)
         emit targetReadbackSynced(m_state.hasFrequency, m_state.hasLevel);
         break;
 
+    case detail::UsgJob::Type::VerifyRfOutput:
+        m_state.hasRfOutput = result.hasRfOutput;
+        m_state.rfOutputOn = result.hasRfOutput ? result.rfOutputOn : false;
+        m_state.rfStateUnknown = !result.hasRfOutput;
+        emit stateChanged(m_state);
+        if (!result.ok && !result.error.isEmpty())
+            emit rfOutputVerifyFailed(result.error);
+        break;
+
     case detail::UsgJob::Type::SetFrequency:
         m_state.hasFrequency = result.hasFrequency;
         m_state.frequencyMilliHz = result.hasFrequency ? result.frequencyMilliHz : 0;
@@ -966,6 +1110,7 @@ void UsgController::onWorkerFinished(const detail::UsgJobResult &result)
         break;
 
     case detail::UsgJob::Type::SetRfOutput:
+        m_lastFailureWasEmergencyOff = false;
         if (result.levelChecked) {
             m_state.hasLevel = result.hasLevel;
             m_state.levelCentiDbm = result.hasLevel ? result.levelCentiDbm : 0;
@@ -978,10 +1123,21 @@ void UsgController::onWorkerFinished(const detail::UsgJobResult &result)
         emit stateChanged(m_state);
         if (result.levelChecked && result.hasLevel)
             emit targetReadbackSynced(false, true);
-        if (result.rejected)
+        if (result.rejected) {
             emit operationRejected(result.error);
-        else if (!result.ok && !result.error.isEmpty())
+        } else if (result.isEmergencyOff) {
+            if (result.ok) {
+                emit emergencyOffConfirmed();
+            } else {
+                m_lastFailureWasEmergencyOff = true;
+                emit emergencyOffFailed(result.error, m_state);
+                if (!result.error.isEmpty())
+                    emit operationFailed(result.error);
+                m_lastFailureWasEmergencyOff = false;
+            }
+        } else if (!result.ok && !result.error.isEmpty()) {
             emit operationFailed(result.error);
+        }
         break;
     }
 
