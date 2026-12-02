@@ -2,6 +2,8 @@
 
 namespace ntc {
 
+constexpr int AlarmMonitor::kDefaultThresholdTenths;
+
 void AlarmMonitor::setThresholdTenths(int tenths)
 {
     if (tenths != m_thresholdTenths) {

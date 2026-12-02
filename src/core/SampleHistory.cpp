@@ -2,6 +2,8 @@
 
 namespace ntc {
 
+constexpr int SampleHistory::kDefaultMaxSamples;
+
 void SampleHistory::setMaxSamples(int maxSamples)
 {
     m_maxSamples = qMax(1, maxSamples);
